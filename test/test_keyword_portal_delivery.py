@@ -11,6 +11,11 @@ from app.services.settings_manager import get_settings_manager
 from test.test_keyword_actions import attach, receive_transcription, rows, scenario  # noqa: F401
 
 
+@pytest.fixture(autouse=True)
+def skip_portal_register(monkeypatch):
+    monkeypatch.setattr(portal_alerts, 'register_recipients', lambda recipients: None)
+
+
 def connect_to_portal(key='bdk_portalkey1234'):
     get_settings_manager().set_all_settings({
         'boondock_cloud_connected': 'true',
@@ -122,6 +127,35 @@ def test_disconnecting_leaves_portal_deliveries_queued(scenario, monkeypatch):
     assert not service.process_email_delivery(database)
     assert rows(database)[0]['state'] == 'pending'
     assert rows(database)[0]['attempts'] == 0
+
+
+def test_unpaid_addon_is_not_retried(scenario, monkeypatch):
+    _, database, group = scenario
+    connect_to_portal()
+    portal_action(group)
+    with sqlite3.connect(database) as connection:
+        receive_transcription(connection, 1, 'fire')
+
+    def post(url, json=None, headers=None, timeout=None):
+        return FakeResponse(402, {'error': {'code': 'payment_required', 'message': 'buy the add-on'}})
+
+    monkeypatch.setattr(requests, 'post', post)
+    assert service.process_email_delivery(database)
+    assert rows(database)[0]['state'] == 'failed'
+    assert rows(database)[0]['attempts'] == 1
+    assert rows(database)[0]['last_error'] == 'PortalAlertAddonError'
+
+
+def test_saving_portal_email_without_the_addon_is_rejected(scenario, monkeypatch):
+    _, _, group = scenario
+    connect_to_portal()
+
+    def refuse(recipients):
+        raise portal_alerts.PortalAlertAddonError('unpaid')
+
+    monkeypatch.setattr(portal_alerts, 'register_recipients', refuse)
+    with pytest.raises(ValueError, match='email alerts add-on'):
+        portal_action(group)
 
 
 def test_smtp_and_portal_deliveries_do_not_block_each_other(scenario, monkeypatch):

@@ -19,6 +19,7 @@ import requests
 from flask import Blueprint, jsonify, request
 
 from ..middleware.auth_middleware import require_admin
+from ..services import portal_alerts
 from ..services.settings_manager import get_settings_manager
 
 boondock_cloud_bp = Blueprint("boondock_cloud", __name__)
@@ -674,5 +675,6 @@ def cloud_status():
             "key_prefix": settings.get("boondock_cloud_key_prefix") or "",
             "device_id": settings.get("boondock_cloud_device_id") or "",
             "portal_url": _portal_base_url(),
+            "email_addon": portal_alerts.email_addon_active() if connected else None,
         }
     )

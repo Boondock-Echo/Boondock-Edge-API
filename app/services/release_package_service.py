@@ -1,7 +1,10 @@
 """Install independently versioned GitHub component TAR releases with rollback."""
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows: no advisory locking, dev only
+    fcntl = None
 import gzip
 import hashlib
 import io
@@ -63,13 +66,13 @@ def _load_state() -> dict:
 def _installation_lock():
     with (backups_dir() / ".install.lock").open("a") as stream:
         try:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if fcntl: fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise ValueError("Another installation or rollback is in progress") from exc
         try:
             yield
         finally:
-            fcntl.flock(stream, fcntl.LOCK_UN)
+            if fcntl: fcntl.flock(stream, fcntl.LOCK_UN)
 
 
 def get_status() -> dict:

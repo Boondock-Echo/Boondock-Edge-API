@@ -196,6 +196,13 @@ def save_action(data, action_id=None):
             'kasa': {'device_host', 'outlet_id', 'command'},
         }[action['kind']]
         action = {key: value for key, value in action.items() if key in config_fields | {'id', 'name', 'kind'}}
+        if action.get('kind') == 'email' and action.get('delivery') == 'portal':
+            try:
+                portal_alerts.register_recipients(action['to'])
+            except portal_alerts.PortalAlertAddonError as error:
+                raise ValueError(
+                    'Portal email requires the email alerts add-on. Buy it in the Boondock portal, or use your own email server.'
+                ) from error
         if not manager.save_keyword_action(action, create=action_id is None):
             raise LookupError('Action not found')
     return action
@@ -374,7 +381,7 @@ def process_email_delivery(database=None, now=None, *, kind='email'):
                 # Keep server replies, credentials, and message content out of errors.
                 connection.execute(
                     '''UPDATE keyword_action_deliveries SET state=?, next_attempt_at=?, lease_until=0, last_error=? WHERE id=?''',
-                    ('failed' if attempts >= 3 or isinstance(error, (PartialEmailDeliveryError, portal_alerts.PortalAlertPartialError)) else 'pending', now + 30 * 2 ** (attempts - 1),
+                    ('failed' if attempts >= 3 or isinstance(error, (PartialEmailDeliveryError, portal_alerts.PortalAlertPartialError, portal_alerts.PortalAlertAddonError)) else 'pending', now + 30 * 2 ** (attempts - 1),
                      type(error).__name__, row['id']),
                 )
             else:

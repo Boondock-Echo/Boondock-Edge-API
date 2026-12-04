@@ -1,7 +1,10 @@
 """Component build information and the installer's persistent Edge manifest."""
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows: no advisory locking, dev only
+    fcntl = None
 import json
 import os
 import re
@@ -85,11 +88,11 @@ def manifest_lock(data_root: Path):
     """Serialize read/modify/write operations across processes and components."""
     data_root.mkdir(parents=True, exist_ok=True)
     with (data_root / ".manifest.lock").open("a") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
+        if fcntl: fcntl.flock(stream, fcntl.LOCK_EX)
         try:
             yield
         finally:
-            fcntl.flock(stream, fcntl.LOCK_UN)
+            if fcntl: fcntl.flock(stream, fcntl.LOCK_UN)
 
 
 def update_component(data_root: Path, component: str, info: dict | None) -> None:
