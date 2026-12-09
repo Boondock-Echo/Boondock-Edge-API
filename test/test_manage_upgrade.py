@@ -27,6 +27,7 @@ def installation(monkeypatch, tmp_path):
     settings = data / 'settings.db'
     monkeypatch.setattr(manage.Config, 'get_settings_db_path', lambda: settings)
     monkeypatch.setattr(manage.Config, 'get_recordings_db_path', lambda: data / 'recordings.db')
+    monkeypatch.setattr('migrations.firmware.sync_latest_firmware', lambda database, data_root: None)
     from app.services import db_initializer
     db_initializer._create_database_schema()
     with sqlite3.connect(settings) as database:
@@ -45,8 +46,10 @@ def test_missing_version_runs_all_migrations(monkeypatch, installation, manifest
                         lambda path: called.append("authorization"))
     monkeypatch.setattr("migrations.dashboard_cutover.upgrade_dashboard_schema",
                         lambda settings, recordings: called.append("dashboard"))
+    monkeypatch.setattr("migrations.firmware.sync_latest_firmware",
+                        lambda settings, root: called.append((settings, root)))
     assert manage.main(["upgrade"]) == 0
-    assert called == ["authorization", "dashboard"]
+    assert called == ["authorization", "dashboard", (data / 'settings.db', data)]
     with sqlite3.connect(data / 'settings.db') as database:
         assert database.execute('SELECT threshold, synced FROM channels').fetchone() == ('35', 0)
     assert json.loads((data / "manifest.json").read_text()) == {**(manifest or {}), "api": info}

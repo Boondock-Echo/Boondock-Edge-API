@@ -1346,7 +1346,14 @@ def get_device_settings(mac, channel):
             "type": "string",
             "required": True,
             "description": "Installed firmware version e.g. 1.0.0",
-        }
+        },
+        {
+            "name": "device_type",
+            "in": "query",
+            "type": "string",
+            "required": False,
+            "description": "Device type to match against the firmware catalog. Omit for untyped firmware.",
+        },
     ],
     "responses": {
         "200": {"description": "Upgrade status"},
@@ -1362,7 +1369,7 @@ def firmware_check():
         from ..services.firmware_device_service import find_upgrade_for_device
 
         base = request.url_root.rstrip("/")
-        up = find_upgrade_for_device(cv)
+        up = find_upgrade_for_device(cv, request.args.get("device_type", ""))
         if not up:
             return (
                 jsonify(

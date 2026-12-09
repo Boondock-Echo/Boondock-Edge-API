@@ -44,7 +44,6 @@ def migrate_json_to_sqlite():
         'reboot_history.json': os.path.join(_DB_DIR, 'reboot_history.json'),
         'scanner_inventory.json': os.path.join(_DB_DIR, 'scanner_inventory.json'),
         'recorders_inventory.json': os.path.join(_DB_DIR, 'recorders_inventory.json'),
-        'firmware_metadata.json': os.path.join(_DB_DIR, 'firmware_metadata.json'),
         'queue.json': os.path.join(_DB_DIR, 'queue.json'),
     }
     
@@ -234,18 +233,6 @@ def migrate_json_to_sqlite():
             migrated_count += 1
         except Exception as e:
             logger.error(f"✗ Error migrating recorders_inventory.json: {e}")
-            error_count += 1
-    
-    # Migrate firmware_metadata.json
-    if os.path.exists(json_files['firmware_metadata.json']):
-        try:
-            with open(json_files['firmware_metadata.json'], 'r', encoding='utf-8') as f:
-                firmware_data = json.load(f)
-            settings_manager.save_firmware_metadata(firmware_data)
-            logger.info("✓ Migrated firmware_metadata.json")
-            migrated_count += 1
-        except Exception as e:
-            logger.error(f"✗ Error migrating firmware_metadata.json: {e}")
             error_count += 1
     
     # Migrate queue.json

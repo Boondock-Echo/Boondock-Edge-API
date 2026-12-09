@@ -1,31 +1,12 @@
 """Device-facing firmware check and file resolution (OTA from Edge server)."""
-import json
-import logging
 import re
 from pathlib import Path
 from config import DATA_ROOT
 from typing import Any, Dict, Optional, Tuple
 
-from .settings_manager import get_settings_manager
+from .firmware_catalog import FIRMWARE_FILES, read_entries
 
-logger = logging.getLogger(__name__)
-
-# Same tree as db_initializer / release: <repo>/firmware/<id>/firmware.bin
 _REPO_FIRMWARE_DIR = DATA_ROOT / "firmware"
-
-
-def _load_firmware_metadata_dict() -> Dict[str, Any]:
-    m = get_settings_manager().get_firmware_metadata()
-    if m:
-        return m
-    path = _REPO_FIRMWARE_DIR / "firmware.json"
-    if path.is_file():
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception as e:
-            logger.warning("Failed to read %s: %s", path, e)
-    return {}
 
 
 def _version_tuple(v: str) -> Tuple[int, ...]:
@@ -65,19 +46,22 @@ def _firmware_bin_exists(firmware_id: str, metadata: Dict[str, Any]) -> bool:
     return (d / "firmware.bin").is_file()
 
 
-def find_upgrade_for_device(current_version: str) -> Optional[Tuple[str, str, str]]:
+def find_upgrade_for_device(current_version: str, device_type: str = "") -> Optional[Tuple[str, str, str]]:
     """
     Return (firmware_id, target_version, description) if a newer build exists on disk.
     """
-    metadata = _load_firmware_metadata_dict()
+    metadata = read_entries()
     if not metadata:
         return None
 
     cur = _version_tuple(current_version)
+    device_type = device_type.strip().casefold()
     best: Optional[Tuple[Tuple[int, ...], str, str, str]] = None
 
     for firmware_id, info in metadata.items():
         if not isinstance(info, dict):
+            continue
+        if str(info.get("device_type") or "").strip().casefold() != device_type:
             continue
         ver = _version_from_entry(firmware_id, info)
         if not ver:
@@ -98,10 +82,10 @@ def find_upgrade_for_device(current_version: str) -> Optional[Tuple[str, str, st
 
 
 def get_firmware_file_path(firmware_id: str, filename: str) -> Optional[Path]:
-    metadata = _load_firmware_metadata_dict()
+    metadata = read_entries()
     if firmware_id not in metadata:
         return None
-    if filename not in ("firmware.bin", "bootloader.bin", "partitions.bin"):
+    if filename not in FIRMWARE_FILES:
         return None
     d = _firmware_dir_for_id(firmware_id, metadata)
     path = (d / filename).resolve()

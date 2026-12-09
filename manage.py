@@ -235,6 +235,7 @@ def upgrade() -> None:
     from migrations.authorization import upgrade_authorization_schema
     from migrations.dashboard_cutover import upgrade_dashboard_schema
     from migrations.channel_settings_sync import upgrade_channel_settings_schema
+    from migrations.firmware import sync_latest_firmware
     from migrations.keyword_actions import upgrade_keyword_actions_schema
 
     with manifest_lock(DATA_ROOT):
@@ -257,6 +258,7 @@ def upgrade() -> None:
         # No release version has yet been assigned to channel delivery tracking.
         upgrade_channel_settings_schema(Config.get_settings_db_path())
         upgrade_keyword_actions_schema(Config.get_settings_db_path(), Config.get_recordings_db_path())
+        sync_latest_firmware(Config.get_settings_db_path(), DATA_ROOT)
 
         # Add future migrations here with independent version checks, in order.
 
@@ -295,7 +297,10 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.command == "setup":
+            from migrations.firmware import sync_latest_firmware
+
             initialize(load_setup(args.config))
+            sync_latest_firmware(Config.get_settings_db_path(), DATA_ROOT)
         elif args.command == "upgrade":
             upgrade()
 

@@ -4,7 +4,7 @@ import re
 import sys
 import threading
 import time
-from config import DATA_ROOT
+from config import Config, DATA_ROOT
 from collections import deque
 from datetime import datetime, timezone
 import subprocess
@@ -16,6 +16,8 @@ from flask import Blueprint, jsonify, request
 from ..middleware.auth_middleware import require_admin
 from serial import Serial, SerialException
 import serial.tools.list_ports
+from app.services import firmware_catalog
+from migrations.firmware import sync_latest_firmware
 from app.services.recorder_monitor import (
     start_monitoring_for_device,
     stop_monitoring_for_device,
@@ -50,6 +52,7 @@ _settings_manager = get_settings_manager()
 RECORDER_CONFIG_DIR = DATA_ROOT / 'db' / 'recorder_configs'
 FIRMWARE_STORAGE_DIR = DATA_ROOT / 'firmware'
 
+_firmware_sync_lock = threading.Lock()
 _inventory_lock = threading.Lock()
 _terminal_sessions = {}
 _terminal_sessions_lock = threading.Lock()
@@ -782,129 +785,17 @@ def list_serial_ports():
     return jsonify({'ports': ports, 'count': len(ports)})
 
 
-# Firmware Management Functions
-def _ensure_firmware_storage():
-    """Ensure firmware storage directory exists."""
-    FIRMWARE_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+def _get_firmware_dir(firmware_id, metadata):
+    folder = metadata[firmware_id]['folder']
+    storage = FIRMWARE_STORAGE_DIR.resolve()
+    directory = (storage / folder).resolve()
+    if directory == storage or not directory.is_relative_to(storage):
+        raise ValueError(f'Invalid firmware folder for {firmware_id}')
+    return directory
 
 
-def _get_firmware_json_path():
-    """Get the path to the firmware.json file."""
-    return FIRMWARE_STORAGE_DIR / 'firmware.json'
-
-
-def _load_firmware_metadata():
-    """Load firmware metadata from JSON file."""
-    _ensure_firmware_storage()
-    json_path = _get_firmware_json_path()
-    _logger.info("Loading firmware metadata from: %s", json_path)
-    _logger.info("Firmware storage directory: %s", FIRMWARE_STORAGE_DIR)
-    _logger.info("JSON file exists: %s", json_path.exists())
-    try:
-        if json_path.exists():
-            with open(json_path, 'r', encoding='utf-8') as f:
-                content = f.read()
-                if not content or not content.strip():
-                    _logger.warning("Firmware JSON file is empty: %s", json_path)
-                    return {}
-                metadata = json.loads(content)
-                if not isinstance(metadata, dict):
-                    _logger.error("Firmware JSON file does not contain a dictionary: %s", json_path)
-                    return {}
-                _logger.info("Loaded firmware metadata: %d entries - %s", len(metadata), list(metadata.keys()))
-                return metadata if metadata else {}
-        else:
-            _logger.warning("Firmware JSON file not found at: %s", json_path)
-            _logger.info("Firmware directory(%s) exists: %s", FIRMWARE_STORAGE_DIR, FIRMWARE_STORAGE_DIR.exists())
-            if FIRMWARE_STORAGE_DIR.exists():
-                try:
-                    _logger.info("Contents of firmware directory: %s", [p.name for p in FIRMWARE_STORAGE_DIR.iterdir()])
-                except Exception as list_exc:
-                    _logger.warning("Could not list firmware directory contents: %s", list_exc)
-        
-        # Migration: If JSON doesn't exist but database has data, migrate it (one-time migration)
-        # Only do this if JSON file truly doesn't exist
-        if not json_path.exists():
-            try:
-                db_metadata = _settings_manager.get_firmware_metadata()
-                if db_metadata:
-                    _logger.info("Migrating firmware metadata from database to JSON file (one-time migration)")
-                    _save_firmware_metadata(db_metadata)
-                    return db_metadata
-            except Exception as mig_exc:
-                _logger.debug("Database migration check failed (this is okay): %s", mig_exc)
-                pass  # Database methods may not work, that's okay
-        
-        return {}
-    except json.JSONDecodeError as exc:
-        _logger.error("Invalid JSON in firmware.json at %s: %s", json_path, exc, exc_info=True)
-        return {}
-    except Exception as exc:
-        _logger.error("Failed to load firmware metadata from %s: %s", json_path, exc, exc_info=True)
-        return {}
-
-
-def _save_firmware_metadata(metadata):
-    """Save firmware metadata to JSON file."""
-    _ensure_firmware_storage()
-    json_path = _get_firmware_json_path()
-    _logger.info("Saving firmware metadata to: %s", json_path)
-    _logger.info("Metadata to save: %d entries - %s", len(metadata), list(metadata.keys()))
-    try:
-        # Create directory if it doesn't exist
-        json_path.parent.mkdir(parents=True, exist_ok=True)
-        
-        # Write to a temporary file first, then rename (atomic write)
-        temp_path = json_path.with_name(json_path.name + ".tmp")
-        with open(temp_path, 'w', encoding='utf-8') as f:
-            json.dump(metadata, f, indent=2, ensure_ascii=False)
-        
-        # Atomic rename
-        if temp_path.exists():
-            temp_path.replace(json_path)
-        
-        # Verify the file was written and can be read back
-        if json_path.exists():
-            file_size = json_path.stat().st_size
-            _logger.info("Firmware metadata saved successfully to %s (size: %d bytes)", json_path, file_size)
-            
-            # Verify by reading it back
-            try:
-                with open(json_path, 'r', encoding='utf-8') as f:
-                    verify_metadata = json.load(f)
-                if verify_metadata == metadata:
-                    _logger.info("Verified: JSON file contains correct data")
-                else:
-                    _logger.warning("Warning: JSON file content doesn't match what was written")
-            except Exception as verify_exc:
-                _logger.error("Failed to verify written JSON file: %s", verify_exc)
-        else:
-            _logger.error("Firmware metadata file was not created at %s", json_path)
-            raise IOError(f"Failed to create firmware.json file at {json_path}")
-            
-    except Exception as exc:
-        _logger.error("Failed to save firmware metadata to %s: %s", json_path, exc, exc_info=True)
-        # Clean up temp file if it exists
-        (json_path.with_name(json_path.name + ".tmp")).unlink(missing_ok=True)
-        raise
-
-
-def _get_firmware_dir(firmware_id, metadata=None):
-    """Get the directory path for a specific firmware using the folder field from metadata."""
-    if metadata is None:
-        metadata = _load_firmware_metadata()
-    
-    # Get folder from metadata, fallback to firmware_id if not found
-    firmware_info = metadata.get(firmware_id, {})
-    folder = firmware_info.get('folder', firmware_id)
-    return FIRMWARE_STORAGE_DIR / folder
-
-
-@recorders_bp.route('/firmware', methods=['GET'])
-@require_admin
-def list_firmwares():
-    """List all stored firmware groups."""
-    metadata = _load_firmware_metadata()
+def _list_firmware_entries():
+    metadata = firmware_catalog.read_entries()
     _logger.debug("Firmware metadata loaded: %d entries", len(metadata))
     firmwares = []
     for firmware_id, info in metadata.items():
@@ -918,13 +809,40 @@ def list_firmwares():
         firmwares.append({
             'id': firmware_id,
             'name': info.get('name', firmware_id),
+            'version': str(info.get('version') or ''),
+            'device_type': info.get('device_type') or '',
             'description': info.get('description', ''),
             'folder': info.get('folder', firmware_id),
             'created_at': info.get('created_at', ''),
             'files': files
         })
     _logger.info("Returning %d firmware entries", len(firmwares))
+    return firmwares
+
+
+@recorders_bp.route('/firmware', methods=['GET'])
+@require_admin
+def list_firmwares():
+    """List all stored firmware groups."""
+    firmwares = _list_firmware_entries()
     return jsonify({'firmwares': firmwares, 'count': len(firmwares)})
+
+
+@recorders_bp.route('/firmware/check', methods=['POST'])
+@require_admin
+def check_github_firmware():
+    """Refresh the recorder firmware catalog from the managed GitHub releases."""
+    if not _firmware_sync_lock.acquire(blocking=False):
+        return jsonify({'message': 'A firmware check is already running.'}), 409
+
+    try:
+        updated_count = sync_latest_firmware(Config.get_settings_db_path(), DATA_ROOT)
+        return jsonify({'updated_count': updated_count, 'firmwares': _list_firmware_entries()})
+    except (OSError, ValueError):
+        _logger.exception('Could not sync firmware from GitHub')
+        return jsonify({'message': 'Could not sync firmware from GitHub.'}), 502
+    finally:
+        _firmware_sync_lock.release()
 
 
 @recorders_bp.route('/firmware', methods=['POST'])
@@ -937,9 +855,12 @@ def upload_firmware():
     firmware_name = request.form.get('name', '').strip()
     if not firmware_name:
         return jsonify({'message': 'Firmware name cannot be empty.'}), 400
+
+    version = request.form.get('version', '').strip()
+    device_type = request.form.get('device_type', '').strip()
     
     # Check for required files
-    required_files = ['bootloader.bin', 'partitions.bin', 'firmware.bin']
+    required_files = firmware_catalog.FIRMWARE_FILES
     uploaded_files = {}
     
     for file_key in required_files:
@@ -955,85 +876,86 @@ def upload_firmware():
         
         uploaded_files[file_key] = file
     
-    # Generate firmware ID
-    firmware_id = secure_filename(firmware_name).replace(' ', '_').lower()
-    timestamp = datetime.utcnow().isoformat() + 'Z'
-    
-    # Ensure unique ID
-    metadata = _load_firmware_metadata()
-    original_id = firmware_id
-    counter = 1
-    while firmware_id in metadata:
-        firmware_id = f"{original_id}_{counter}"
-        counter += 1
-    
-    # Create firmware directory (folder will be same as firmware_id for new uploads)
-    firmware_dir = _get_firmware_dir(firmware_id)
-    firmware_dir.mkdir(parents=True, exist_ok=True)
-    
-    # Save files
+    base_id = secure_filename(firmware_name).lower()
+    if not base_id:
+        return jsonify({'message': 'Firmware name must contain a valid filename character.'}), 400
+
+    firmware_dir = None
     try:
+        metadata = firmware_catalog.read_entries()
+        reserved_ids = {'latest_echo', 'latest_tango'}
+        FIRMWARE_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+        firmware_id = base_id
+        counter = 1
+        while firmware_dir is None:
+            if firmware_id not in metadata and firmware_id not in reserved_ids:
+                candidate = FIRMWARE_STORAGE_DIR / firmware_id
+                try:
+                    candidate.mkdir()
+                except FileExistsError:
+                    pass
+                else:
+                    firmware_dir = candidate
+                    break
+            firmware_id = f"{base_id}_{counter}"
+            counter += 1
+
         for file_key, file in uploaded_files.items():
-            file_path = firmware_dir / file_key
-            file.save(file_path)
-            _logger.info("Saved firmware file: %s", file_path)
-        
-        # Update metadata
-        metadata[firmware_id] = {
+            file.save(firmware_dir / file_key)
+
+        firmware_catalog.add_entry(firmware_id, {
             'name': firmware_name,
-            'description': '',
-            'folder': firmware_id,  # Folder is same as firmware_id for uploaded firmware
-            'created_at': timestamp
-        }
-        
-        # Save to JSON file
-        try:
-            _save_firmware_metadata(metadata)
-            _logger.info("Firmware metadata saved to JSON file successfully")
-        except Exception as save_exc:
-            _logger.error("Failed to save firmware metadata to JSON: %s", save_exc, exc_info=True)
-            # Don't fail the upload if JSON save fails, but log the error
-            # The files are already saved, so we can continue
-        
+            'version': version,
+            'device_type': device_type,
+            'folder': firmware_id,
+            'created_at': datetime.now(timezone.utc).isoformat(),
+        })
         return jsonify({
             'message': 'Firmware uploaded successfully.',
             'firmware_id': firmware_id,
-            'name': firmware_name
+            'name': firmware_name,
+            'version': version,
+            'device_type': device_type
         })
     except Exception as exc:
         _logger.exception("Error saving firmware files")
         # Clean up on error
-        if firmware_dir.exists():
-            shutil.rmtree(firmware_dir)
+        if firmware_dir is not None:
+            shutil.rmtree(firmware_dir, ignore_errors=True)
         return jsonify({'message': f'Error saving firmware: {exc}'}), 500
 
 
 @recorders_bp.route('/firmware/<firmware_id>', methods=['PUT'])
 @require_admin
 def update_firmware(firmware_id):
-    """Update firmware metadata (name and description)."""
-    metadata = _load_firmware_metadata()
-    
-    if firmware_id not in metadata:
-        return jsonify({'message': 'Firmware not found.'}), 404
-    
-    payload = request.get_json(silent=True) or {}
+    """Update editable firmware metadata."""
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({'message': 'Firmware metadata must be a JSON object.'}), 400
+    for field in ('name', 'description', 'version', 'device_type'):
+        if field in payload and not isinstance(payload[field], str):
+            return jsonify({'message': f'{field} must be a string.'}), 400
+
     name = payload.get('name', '').strip()
-    description = payload.get('description', '').strip()
-    
     if not name:
         return jsonify({'message': 'Firmware name is required.'}), 400
-    
+
     try:
-        metadata[firmware_id]['name'] = name
-        metadata[firmware_id]['description'] = description
-        _save_firmware_metadata(metadata)
-        
+        firmware = firmware_catalog.update_entry(
+            firmware_id, name, payload.get('description', '').strip(),
+            payload['version'].strip() if 'version' in payload else None,
+            payload['device_type'].strip() if 'device_type' in payload else None,
+        )
+        if firmware is None:
+            return jsonify({'message': 'Firmware not found.'}), 404
+
         return jsonify({
             'message': 'Firmware updated successfully.',
             'firmware_id': firmware_id,
             'name': name,
-            'description': description
+            'description': firmware['description'],
+            'version': firmware['version'],
+            'device_type': firmware['device_type']
         })
     except Exception as exc:
         _logger.exception("Error updating firmware")
@@ -1044,26 +966,24 @@ def update_firmware(firmware_id):
 @require_admin
 def delete_firmware(firmware_id):
     """Delete a firmware group."""
-    metadata = _load_firmware_metadata()
-    
-    if firmware_id not in metadata:
-        return jsonify({'message': 'Firmware not found.'}), 404
-    
-    firmware_dir = _get_firmware_dir(firmware_id, metadata)
-    
     try:
-        # Delete directory
-        if firmware_dir.exists():
-            shutil.rmtree(firmware_dir)
-        
-        # Remove from metadata
-        del metadata[firmware_id]
-        _save_firmware_metadata(metadata)
-        
-        return jsonify({'message': 'Firmware deleted successfully.'})
+        deleted, folder = firmware_catalog.delete_entry(firmware_id)
+        if not deleted:
+            return jsonify({'message': 'Firmware not found.'}), 404
     except Exception as exc:
         _logger.exception("Error deleting firmware")
         return jsonify({'message': f'Error deleting firmware: {exc}'}), 500
+
+    # GitHub bundles may still be in use by a flash or an API rollback.
+    if folder and not folder.startswith('.releases/'):
+        try:
+            firmware_dir = _get_firmware_dir(firmware_id, {firmware_id: {'folder': folder}})
+            if firmware_dir.exists():
+                shutil.rmtree(firmware_dir)
+        except (OSError, ValueError):
+            _logger.exception("Could not remove firmware files for %s", firmware_id)
+
+    return jsonify({'message': 'Firmware deleted successfully.'})
 
 
 def _update_flash_progress(port, status, progress=0, message='', output='', error=''):
@@ -1093,15 +1013,8 @@ def _clear_flash_progress(port):
 
 def _parse_progress_from_line(line):
     """Parse progress percentage from esptool output line."""
-    # Look for patterns like "Writing at 0x00010000... (100 %)"
-    match = re.search(r'\((\d+)\s*%\)', line)
-    if match:
-        return int(match.group(1))
-    # Look for patterns like "100%" or "50%"
-    match = re.search(r'(\d+)%', line)
-    if match:
-        return int(match.group(1))
-    return None
+    match = re.search(r'(\d+(?:\.\d+)?)\s*%', line)
+    return float(match.group(1)) if match else None
 
 
 def _flash_firmware_thread(port, firmware_id, bootloader_path, partitions_path, firmware_path):
@@ -1238,7 +1151,7 @@ def flash_firmware():
         time.sleep(2.0)
         
         # Verify firmware exists
-        metadata = _load_firmware_metadata()
+        metadata = firmware_catalog.read_entries()
         if firmware_id not in metadata:
             set_port_flashing(port, False)
             return jsonify({'message': 'Firmware not found.'}), 404

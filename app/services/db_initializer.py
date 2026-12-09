@@ -3,14 +3,13 @@ Database initialization utility for settings.db.
 Creates the database with default values if it doesn't exist.
 """
 
-import json
 import logging
 import sqlite3
 import threading
 from config import Config, DATA_ROOT
-from datetime import datetime, timezone
 from app.utils.sqlite_utils import connect_sqlite
 from .settings_manager import SettingsManager
+from migrations.firmware import initialize_firmware_catalog
 
 logger = logging.getLogger(__name__)
 
@@ -248,8 +247,6 @@ def _create_database_schema():
             )
         ''')
 
-        # Firmware metadata is now stored in firmware/firmware.json (not in database)
-
         # Queue table
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS queue (
@@ -272,6 +269,8 @@ def _create_database_schema():
         raise
     finally:
         conn.close()
+
+    initialize_firmware_catalog(Config.get_settings_db_path(), DATA_ROOT)
 
 # Default settings rows that must always exist.
 DEFAULT_SETTINGS = {
@@ -383,20 +382,6 @@ def initialize_settings_database():
         ],
     }
 
-    # Default firmware metadata
-    FIRMWARE_STORAGE_DIR = DATA_ROOT / 'firmware'
-    DEFAULT_FIRMWARE_ID = "default"
-    DEFAULT_FIRMWARE_DIR = FIRMWARE_STORAGE_DIR / DEFAULT_FIRMWARE_ID
-    DEFAULT_FIRMWARE = {
-        DEFAULT_FIRMWARE_ID: {
-            "name": "Default Firmware",
-            "version": "1.0.0",
-            "description": "Default firmware included with the release",
-            "folder": DEFAULT_FIRMWARE_ID,
-            "created_at": datetime.utcnow().isoformat() + 'Z'
-        }
-    }
-
     try:
         # Initialize default data - setup wizard is disabled, so always populate defaults
 
@@ -411,47 +396,6 @@ def initialize_settings_database():
         default_group_id = settings_manager.save_group(DEFAULT_GROUP)
         if default_group_id < 0:
             raise RuntimeError("Unable to create the default authorization group")
-
-        # Initialize default firmware metadata (JSON file)
-        logger.info("Setting default firmware metadata...")
-        firmware_json_path = FIRMWARE_STORAGE_DIR / 'firmware.json'
-
-        # Load existing firmware metadata from JSON file
-        existing_firmware = {}
-        if firmware_json_path.exists():
-            try:
-                with open(firmware_json_path, 'r', encoding='utf-8') as f:
-                    existing_firmware = json.load(f)
-            except Exception as e:
-                logger.warning(f"Failed to load existing firmware.json: {e}")
-
-        # Only add default firmware if it doesn't exist and the files are present
-        if DEFAULT_FIRMWARE_ID not in existing_firmware:
-            # Check if default firmware files exist
-            bootloader_path = DEFAULT_FIRMWARE_DIR / 'bootloader.bin'
-            partitions_path = DEFAULT_FIRMWARE_DIR / 'partitions.bin'
-            firmware_path = DEFAULT_FIRMWARE_DIR / 'firmware.bin'
-
-            if all(p.exists() for p in [bootloader_path, partitions_path, firmware_path]):
-                # Merge with existing firmware metadata (don't overwrite other firmware entries)
-                merged_firmware = existing_firmware.copy()
-                merged_firmware.update(DEFAULT_FIRMWARE)
-
-                # Ensure firmware directory exists
-                FIRMWARE_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
-
-                # Save to JSON file
-                try:
-                    with open(firmware_json_path, 'w', encoding='utf-8') as f:
-                        json.dump(merged_firmware, f, indent=2, ensure_ascii=False)
-                    logger.info("Default firmware metadata added to firmware.json (files found).")
-                except Exception as e:
-                    logger.error(f"Failed to save firmware.json: {e}")
-            else:
-                logger.warning("Default firmware files not found. Skipping default firmware entry.")
-                logger.debug(f"Expected files: {bootloader_path}, {partitions_path}, {firmware_path}")
-        else:
-            logger.info("Default firmware already exists in firmware.json.")
 
         logger.info("=" * 60)
         logger.info("✓ Database initialization complete!")

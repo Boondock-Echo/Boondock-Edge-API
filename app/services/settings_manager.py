@@ -15,7 +15,7 @@ import logging
 import re
 import threading
 import time
-from config import Config, DATA_ROOT
+from config import Config
 from app.utils.sqlite_utils import connect_sqlite, log_slow_operation
 from typing import Any, Dict, List, Optional, Union
 from datetime import datetime, timezone
@@ -1934,39 +1934,6 @@ class SettingsManager:
                 return False
             finally:
                 conn.close()
-    
-    # ==================== FIRMWARE METADATA METHODS ====================
-    # Firmware metadata is stored in firmware/firmware.json (not in the database).
-
-    def _get_firmware_json_path(self) -> str:
-        """Return the path to firmware/firmware.json."""
-        return DATA_ROOT / 'firmware' / 'firmware.json'
-
-    def get_firmware_metadata(self) -> Dict[str, Any]:
-        """Get firmware metadata from firmware/firmware.json."""
-        firmware_path = self._get_firmware_json_path()
-        try:
-            if not firmware_path.exists():
-                return {}
-            with open(firmware_path, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except Exception as e:
-            logger.error(f"Error reading firmware metadata from {firmware_path}: {e}")
-            return {}
-
-    def save_firmware_metadata(self, metadata: Dict[str, Any]) -> bool:
-        """Save firmware metadata to firmware/firmware.json."""
-        firmware_path = self._get_firmware_json_path()
-        try:
-            firmware_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = firmware_path.with_name(firmware_path.name + ".tmp")
-            with open(tmp_path, 'w', encoding='utf-8') as f:
-                json.dump(metadata, f, indent=2, ensure_ascii=False)
-            tmp_path.replace(firmware_path)
-            return True
-        except Exception as e:
-            logger.error(f"Error saving firmware metadata to {firmware_path}: {e}")
-            return False
     
     # ==================== QUEUE METHODS ====================
     

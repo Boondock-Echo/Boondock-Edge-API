@@ -13,7 +13,7 @@ The Edge backend in this repo now supports **both** legacy Edge firmware and **c
 | `POST /api/v2/audio/s3` | **Yes** — same handler as v1; **default `convert_to_mp3` is true** on v2 (false on v1 if omitted). |
 | `POST /api/v1/events` | **Yes** — JSON body `{ mac_address, event_type, event_data? }` when **`mac` query param is absent**. With **`?mac=`**, legacy channel/ping behavior is unchanged. |
 | `POST /api/v1/upload/logs` | **Yes** — alias of `/api/V1/upload/logs`; **`.txt` / `.log` / `.json`**. |
-| `GET /api/v1/firmware/check` | **Yes** — reads `firmware/firmware.json` (settings DB copy first, else repo `firmware/firmware.json`). |
+| `GET /api/v1/firmware/check` | **Yes** — reads the SQLite firmware catalog. Pass `device_type=echo` or `device_type=tango` for GitHub firmware, or omit it to check untyped entries. |
 | OTA download | **`GET /api/v1/firmware/download/<firmware_id>/firmware.bin`** (also `bootloader.bin`, `partitions.bin`). `download_link` in check response points at this URL on the Edge host. |
 
 **Cloud lifecycle events** are stored in SQLite table **`cloud_device_events`** on the **recordings** database (async insert after `200`, MAC stored as **12 hex uppercase**). Those events also drive **channel visual state** (online / recording / idle / error / warning) and **offline** when no activity for ~150s.
