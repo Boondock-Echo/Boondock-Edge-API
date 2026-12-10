@@ -36,7 +36,7 @@ def insert_entries(connection, entries):
 
 def read_entries(database=None):
     with closing(connect_sqlite(database or Config.get_settings_db_path(), row_factory=True)) as connection:
-        return {row['id']: dict(row) for row in connection.execute('SELECT * FROM firmware_catalog ORDER BY rowid')}
+        return {row['id']: dict(row) for row in connection.execute('SELECT * FROM firmware_catalog ORDER BY rowid DESC')}
 
 
 def add_entry(firmware_id, info):
