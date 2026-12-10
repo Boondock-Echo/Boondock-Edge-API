@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 _EVENT_QUEUE_MAX_SIZE = 1000
 _EVENT_BATCH_SIZE = 50
 _EVENT_BATCH_WAIT_SECONDS = 0.25
+_UPLOAD_EVENTS_MAX = 100
 _event_queue = queue.Queue(maxsize=_EVENT_QUEUE_MAX_SIZE)
 _writer_lock = threading.Lock()
 _writer_thread = None
@@ -47,6 +48,40 @@ CLOUD_EVENT_TYPE_TO_ID = {
 
 def cloud_event_type_id(event_type: str) -> int:
     return CLOUD_EVENT_TYPE_TO_ID.get((event_type or "").strip().lower(), 99)
+
+
+def parse_upload_events(raw: Optional[str]) -> tuple[list[tuple[str, dict]], dict[str, int]]:
+    """Validate the optional multipart events field and count the results."""
+    summary = {"accepted": 0, "skipped": 0, "dropped": 0}
+    if not raw or not raw.strip():
+        return [], summary
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, RecursionError):
+        logger.warning("Ignoring invalid upload events JSON")
+        return [], summary
+    if not isinstance(parsed, list):
+        logger.warning("Ignoring upload events: expected a JSON array")
+        return [], summary
+
+    events = []
+    summary["dropped"] = max(0, len(parsed) - _UPLOAD_EVENTS_MAX)
+    for item in parsed[:_UPLOAD_EVENTS_MAX]:
+        if not isinstance(item, dict):
+            summary["skipped"] += 1
+            continue
+        event_type = item.get("event_type")
+        if not isinstance(event_type, str) or event_type.lower() not in CLOUD_EVENT_TYPE_TO_ID:
+            summary["skipped"] += 1
+            continue
+        event_data = item.get("event_data")
+        if event_data is not None and not isinstance(event_data, dict):
+            summary["skipped"] += 1
+            continue
+        events.append((event_type, event_data if event_data is not None else {}))
+
+    summary["accepted"] = len(events)
+    return events, summary
 
 
 def _ensure_cloud_events_table(conn) -> None:
@@ -144,7 +179,8 @@ def persist_cloud_device_event_async(
 ) -> None:
     payload = json.dumps(event_data) if event_data is not None else None
     if payload and len(payload) > 60000:
-        payload = payload[:59980] + "... [TRUNCATED]"
+        # Escaping the serialized preview can double its length.
+        payload = json.dumps({"truncated": True, "preview": payload[:29980]})
 
     event = (
         mac_normalized,
@@ -219,15 +255,18 @@ def list_cloud_events_for_mac(
             rows = cur.fetchall()
             out = []
             for r in rows:
+                raw_payload = r["payload"]
+                try:
+                    payload = json.loads(raw_payload) if raw_payload else None
+                except json.JSONDecodeError:
+                    payload = {"truncated": True, "preview": raw_payload}
                 out.append(
                     {
                         "id": r["id"],
                         "mac": r["mac"],
                         "event_type": r["event_type"],
                         "event_type_id": r["event_type_id"],
-                        "payload": json.loads(r["payload"])
-                        if r["payload"]
-                        else None,
+                        "payload": payload,
                         "created_at": r["created_at"],
                     }
                 )

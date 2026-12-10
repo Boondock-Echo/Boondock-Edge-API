@@ -13,7 +13,7 @@ import time
 import uuid
 from config import DATA_ROOT
 from datetime import datetime, timezone
-from flask import Blueprint, after_this_request, jsonify, request, send_file
+from flask import Blueprint, after_this_request, jsonify, make_response, request, send_file
 from flasgger import swag_from
 from ..middleware.auth_middleware import require_admin, require_permission
 from tempfile import NamedTemporaryFile
@@ -74,6 +74,7 @@ from ..services.cloud_device_events import (
     persist_cloud_device_event_async,
     cloud_event_type_id,
     list_cloud_events_for_mac,
+    parse_upload_events,
 )
 
 device_bp = Blueprint('device', __name__)
@@ -435,83 +436,33 @@ def device_cloud_events_list(mac, channel):
 @device_bp.route('/v1/audio/s3', methods=['POST'])
 @device_bp.route('/v2/audio/s3', methods=['POST'])
 @device_bp.route('/upload/audio', methods=['POST'])
+@device_bp.route('/v2/audio/upload', methods=['POST'])
 @require_permission(
     ['device', 'recording.create'], loader=load_request_channel, inject_as='channel'
 )
 @swag_from({
     'tags': ['Audio'],
-    'summary': 'Upload an audio file to S3 (v1: default WAV; v2: default MP3)',
+    'summary': 'Upload audio with optional device events',
     'security': [{'BearerAuth': []}],
     'consumes': ['multipart/form-data'],
     'parameters': [
+        {'name': 'audio_file', 'in': 'formData', 'type': 'file', 'required': True},
         {
-            'name': 'Authorization',
-            'in': 'header',
-            'type': 'string',
-            'required': False,
-            'description': 'Bearer token for authentication (e.g., Bearer your-token)'
-        },
-        {
-            'name': 'mac_address',
+            'name': 'events',
             'in': 'formData',
             'type': 'string',
-            'required': False,
-            'description': 'Optional MAC consistency check; credential selects the channel'
+            'description': 'JSON array of up to 100 device events',
         },
-        {
-            'name': 'audio_file',
-            'in': 'formData',
-            'type': 'file',
-            'required': True,
-            'description': 'WAV file to upload'
-        },
-        {
-            'name': 'convert_to_mp3',
-            'in': 'formData',
-            'type': 'boolean',
-            'required': False,
-            'description': 'Convert WAV → MP3 before upload',
-            'default': False
-        },
-        {
-            'name': 'tags',
-            'in': 'formData',
-            'type': 'string',
-            'required': False,
-            'description': 'JSON containing "recorder", "dock", "user" objects that will be stored as S3 tags',
-            'example': '{"recorder":{"id":"rec-01"},"dock":{"id":"dock-A"},"user":{"name":"Alice"}}'
-        },
-        {
-            'name': 'timestamp',
-            'in': 'formData',
-            'type': 'string',
-            'format': 'date-time',
-            'required': False,
-            'description': 'ISO-8601 time the clip was recorded'
-        }
     ],
     'responses': {
-        '200': {
-            'description': 'Audio uploaded successfully',
-            'schema': {
-                'type': 'object',
-                'properties': {
-                    'message': {'type': 'string'},
-                    'timestamp': {'type': 'string', 'format': 'date-time'}
-                },
-                'required': ['message', 'timestamp']
-            }
-        },
-        '400': {'description': 'Bad request'},
-        '500': {'description': 'Server error during upload or bucket creation'}
-    }
+        '200': {'description': 'Audio saved with accepted, skipped, and dropped event counts'},
+        '400': {'description': 'Invalid audio upload'},
+        '500': {'description': 'Audio could not be saved'},
+    },
 })
-def upload_audio_s3(channel):
-    """Upload audio files from Boondock devices to iDrive storage"""
+def upload_audio_with_events(channel):
     # Registering a response callback here ensures early validation returns are
-    # timed as well as the complete upload path for both routes handled by this
-    # function.
-    is_v2_audio = request.path.rstrip("/").endswith("/api/v2/audio/s3")
+    # timed as well as the complete upload path.
     request_started_at = time.perf_counter()
     step_started_at = request_started_at
     previous_log_duration_ms = 0.0
@@ -566,7 +517,9 @@ def upload_audio_s3(channel):
             key: "[REDACTED]" if key.lower() in redacted_headers else value
             for key, value in request.headers.items()
         }
-        sensitive_form_fields = {"access_token", "api_key", "password", "secret", "token"}
+        sensitive_form_fields = {
+            "access_token", "api_key", "events", "password", "secret", "token",
+        }
         form = {
             key: ["[REDACTED]"] if key.lower() in sensitive_form_fields else values
             for key, values in request.form.to_dict(flat=False).items()
@@ -656,7 +609,7 @@ def upload_audio_s3(channel):
             "yes",
         ]
     else:
-        convert_to_mp3 = bool(is_v2_audio)
+        convert_to_mp3 = True
 
     tags_param = request.form.get("tags")
     timestamp_str = request.form.get("timestamp", "").strip()
@@ -876,6 +829,8 @@ def upload_audio_s3(channel):
         if not is_s3_enabled():
             log_audio_step("s3_enabled_check")
             logging.debug("S3 upload is disabled in settings, skipping S3 upload")
+            if not local_file_saved:
+                return jsonify({"error": "Audio could not be saved"}), 500
             # Use same success message format as when S3 is enabled, so device recognizes it as success
             response = {
                 "message": "Audio uploaded successfully",
@@ -918,7 +873,7 @@ def upload_audio_s3(channel):
                 wav_source = tmp_wav.name
                 temp_wav_created = True
             
-            tmp_mp3 = wav_source.replace(".wav", ".mp3")
+            tmp_mp3 = f"{os.path.splitext(wav_source)[0]}.mp3"
             try:
                 ffmpeg_cmd = [
                     "ffmpeg",
@@ -980,6 +935,9 @@ def upload_audio_s3(channel):
                     upload_source.close()
         log_audio_step("s3_upload")
 
+        if not (local_file_saved or s3_upload_success):
+            return jsonify({"error": "Audio could not be saved"}), 500
+
         response = {
             "message": "Audio uploaded successfully",
             "timestamp": utc_now.isoformat(),
@@ -994,11 +952,54 @@ def upload_audio_s3(channel):
                 response["crc"] = crc_value
 
         log_audio_step("response_build")
-        return jsonify(response), 200
 
+        """Use the existing audio storage flow before recording attached events."""
+        events, summary = parse_upload_events(request.form.get("events"))
+        mac_key = normalize_mac_address(channel["mac"])
+        touch_device_activity(mac_key)
+        if get_stored_visual_state(mac_key) != ChannelVisualState.RECORDING:
+            set_channel_visual_state(mac_key, "online")
+
+        states = {
+            "online": "online",
+            "offline": "offline",
+            "record_begin": ChannelVisualState.RECORDING,
+            "record_end": ChannelVisualState.IDLE,
+            "warning": ChannelVisualState.WARNING,
+            "error": ChannelVisualState.ERROR,
+            "fatal_error": ChannelVisualState.ERROR,
+        }
+        for event_type, event_data in events:
+            try:
+                persist_cloud_device_event_async(
+                    mac_key, cloud_event_type_id(event_type), event_type, event_data
+                )
+                track_event(mac_key)
+                event_name = event_type.lower()
+                state = states.get(event_name)
+                if event_name in ("online", "ping"):
+                    track_connection(mac_key)
+                if (
+                    event_name == "ping"
+                    and get_stored_visual_state(mac_key) != ChannelVisualState.RECORDING
+                ):
+                    state = "online"
+                if state == ChannelVisualState.ERROR:
+                    track_error(mac_key)
+                if state:
+                    set_channel_visual_state(mac_key, state)
+            except Exception:
+                logging.exception(
+                    "Could not process upload event type=%s mac=%s", event_type, mac_key
+                )
+
+        response["events"] = summary
+        return jsonify(response), 200
+    
     except Exception as exc:
         log_audio_step("error_handling")
         logging.exception("Failed during S3 upload flow: %s", exc)
+        return jsonify({"error": "Audio upload failed"}), 500
 
 
 @device_bp.route('/V1/upload/logs', methods=['POST'])
