@@ -13,7 +13,7 @@ import time
 import uuid
 from config import DATA_ROOT
 from datetime import datetime, timezone
-from flask import Blueprint, after_this_request, jsonify, make_response, request, send_file
+from flask import Blueprint, after_this_request, jsonify, request, send_file
 from flasgger import swag_from
 from ..middleware.auth_middleware import require_admin, require_permission
 from tempfile import NamedTemporaryFile
@@ -72,12 +72,38 @@ from ..services.device_health_monitor import (
 )
 from ..services.cloud_device_events import (
     persist_cloud_device_event_async,
-    cloud_event_type_id,
     list_cloud_events_for_mac,
     parse_upload_events,
 )
 
 device_bp = Blueprint('device', __name__)
+
+_EVENT_VISUAL_STATES = {
+    "online": "online",
+    "offline": "offline",
+    "record_begin": ChannelVisualState.RECORDING,
+    "record_end": ChannelVisualState.IDLE,
+    "warning": ChannelVisualState.WARNING,
+    "error": ChannelVisualState.ERROR,
+    "fatal_error": ChannelVisualState.ERROR,
+}
+
+
+def _process_device_event(mac_key, event_type, event_data):
+    persist_cloud_device_event_async(mac_key, event_type, event_data)
+    touch_device_activity(mac_key)
+    track_event(mac_key)
+    if event_type in ("online", "ping"):
+        track_connection(mac_key)
+
+    state = _EVENT_VISUAL_STATES.get(event_type)
+    if event_type == "ping" and get_stored_visual_state(mac_key) != ChannelVisualState.RECORDING:
+        state = "online"
+    if state == ChannelVisualState.ERROR:
+        track_error(mac_key)
+    if state:
+        set_channel_visual_state(mac_key, state)
+
 
 def _device_logs_root(mac_key: str) -> str:
     return DATA_ROOT / "logs" / mac_key.lower()
@@ -129,21 +155,17 @@ def post_v1_events():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({'error': 'JSON body is required'}), 400
-    if not (data.get('mac_address') or '').strip() or not (
-        data.get('event_type') or ''
-    ).strip():
+    mac_address = data.get('mac_address')
+    raw_type = data.get('event_type')
+    event_type = raw_type.strip().lower() if isinstance(raw_type, str) else ''
+    if not isinstance(mac_address, str) or not mac_address.strip() or not event_type:
         return jsonify({'error': 'Missing required fields'}), 400
     try:
         """Cloud API: JSON body mac_address, event_type, optional event_data (DEVICE_API.md)."""
-        mac_colon = _normalize_cloud_mac_address(data.get("mac_address") or "")
+        mac_colon = _normalize_cloud_mac_address(mac_address)
         if not mac_colon:
             return jsonify({"error": "Missing required fields"}), 400
 
-        event_type = (data.get("event_type") or "").strip()
-        if not event_type:
-            return jsonify({"error": "Missing required fields"}), 400
-
-        event_type_id = cloud_event_type_id(event_type)
         event_data = data.get("event_data")
         if event_data is not None and not isinstance(event_data, dict):
             event_data = {"value": event_data}
@@ -185,37 +207,7 @@ def post_v1_events():
                 new_token, expires_at = generate_token(mac_colon)
             warning = "Invalid token" if not warning else warning + "; Invalid token"
 
-        persist_cloud_device_event_async(
-            mac_key, event_type_id, event_type, event_data
-        )
-
-        touch_device_activity(mac_key)
-
-        et = event_type.strip().lower()
-        if et == "online":
-            track_connection(mac_key)
-            track_event(mac_key)
-            set_channel_visual_state(mac_key, "online")
-        elif et == "ping":
-            track_connection(mac_key)
-            track_event(mac_key)
-            if get_stored_visual_state(mac_key) != ChannelVisualState.RECORDING:
-                set_channel_visual_state(mac_key, "online")
-        elif et == "record_begin":
-            track_event(mac_key)
-            set_channel_visual_state(mac_key, ChannelVisualState.RECORDING)
-        elif et == "record_end":
-            track_event(mac_key)
-            set_channel_visual_state(mac_key, ChannelVisualState.IDLE)
-        elif et == "warning":
-            track_event(mac_key)
-            set_channel_visual_state(mac_key, ChannelVisualState.WARNING)
-        elif et in ("error", "fatal_error"):
-            track_event(mac_key)
-            track_error(mac_key)
-            set_channel_visual_state(mac_key, ChannelVisualState.ERROR)
-        else:
-            track_event(mac_key)
+        _process_device_event(mac_key, event_type, event_data)
 
         ts = datetime.now(timezone.utc).isoformat()
         body = {"message": "Event received", "timestamp": ts}
@@ -432,6 +424,24 @@ def device_cloud_events_list(mac, channel):
     )
     events = list_cloud_events_for_mac(mac_key, limit=limit, event_types=type_list)
     return jsonify({"events": events, "mac": mac_key}), 200
+
+def _process_audio_upload_events(channel, raw_events):
+    events, summary = parse_upload_events(raw_events)
+    mac_key = normalize_mac_address(channel["mac"])
+    touch_device_activity(mac_key)
+    if get_stored_visual_state(mac_key) != ChannelVisualState.RECORDING:
+        set_channel_visual_state(mac_key, "online")
+
+    for event_type, event_data in events:
+        try:
+            _process_device_event(mac_key, event_type, event_data)
+        except Exception:
+            logging.exception(
+                "Could not process upload event type=%s mac=%s", event_type, mac_key
+            )
+
+    return summary
+
 
 @device_bp.route('/v1/audio/s3', methods=['POST'])
 @device_bp.route('/v2/audio/s3', methods=['POST'])
@@ -844,6 +854,7 @@ def upload_audio_with_events(channel):
                 response["is_duplicate"] = is_duplicate
                 if crc_value is not None:
                     response["crc"] = crc_value
+            response["events"] = _process_audio_upload_events(channel, request.form.get("events"))
             log_audio_step("response_build")
             return jsonify(response), 200
         log_audio_step("s3_enabled_check")
@@ -953,47 +964,7 @@ def upload_audio_with_events(channel):
 
         log_audio_step("response_build")
 
-        """Use the existing audio storage flow before recording attached events."""
-        events, summary = parse_upload_events(request.form.get("events"))
-        mac_key = normalize_mac_address(channel["mac"])
-        touch_device_activity(mac_key)
-        if get_stored_visual_state(mac_key) != ChannelVisualState.RECORDING:
-            set_channel_visual_state(mac_key, "online")
-
-        states = {
-            "online": "online",
-            "offline": "offline",
-            "record_begin": ChannelVisualState.RECORDING,
-            "record_end": ChannelVisualState.IDLE,
-            "warning": ChannelVisualState.WARNING,
-            "error": ChannelVisualState.ERROR,
-            "fatal_error": ChannelVisualState.ERROR,
-        }
-        for event_type, event_data in events:
-            try:
-                persist_cloud_device_event_async(
-                    mac_key, cloud_event_type_id(event_type), event_type, event_data
-                )
-                track_event(mac_key)
-                event_name = event_type.lower()
-                state = states.get(event_name)
-                if event_name in ("online", "ping"):
-                    track_connection(mac_key)
-                if (
-                    event_name == "ping"
-                    and get_stored_visual_state(mac_key) != ChannelVisualState.RECORDING
-                ):
-                    state = "online"
-                if state == ChannelVisualState.ERROR:
-                    track_error(mac_key)
-                if state:
-                    set_channel_visual_state(mac_key, state)
-            except Exception:
-                logging.exception(
-                    "Could not process upload event type=%s mac=%s", event_type, mac_key
-                )
-
-        response["events"] = summary
+        response["events"] = _process_audio_upload_events(channel, request.form.get("events"))
         return jsonify(response), 200
     
     except Exception as exc:

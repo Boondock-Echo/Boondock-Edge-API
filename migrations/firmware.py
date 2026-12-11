@@ -9,7 +9,6 @@ import logging
 import os
 from pathlib import Path
 import re
-from shutil import copyfileobj
 from tempfile import TemporaryDirectory
 from urllib.parse import quote
 from urllib.request import urlopen
@@ -24,6 +23,10 @@ _RELEASE_TAG = re.compile(
     rf'(echo|tango)[_-]v?{_VERSION}|v?{_VERSION}[_-](echo|tango)|(?:latest|beta)-(echo|tango)',
     re.IGNORECASE,
 )
+
+
+class FirmwareSourceError(OSError):
+    """A GitHub request failed or its firmware data could not be validated."""
 
 
 def _reserve_tag_id(tag, folder, registered):
@@ -69,29 +72,43 @@ def initialize_firmware_catalog(database, data_root):
         insert_entries(connection, entries)
 
 
+def _github_chunks(url):
+    size = 0
+    try:
+        with urlopen(url, timeout=30) as response:
+            expected_size = getattr(response, 'length', None)
+            while chunk := response.read(64 * 1024):
+                size += len(chunk)
+                yield chunk
+    except (OSError, HTTPException) as exc:
+        raise FirmwareSourceError(f'Could not download {url}: {exc}') from exc
+    if not size or (expected_size is not None and size != expected_size):
+        raise FirmwareSourceError(f'Empty or incomplete response from {url}')
+
+
 def _download(url, destination):
     for attempt in range(3):
         try:
-            with urlopen(url, timeout=30) as response, destination.open('wb') as output:
-                expected_size = getattr(response, 'length', None)
-                copyfileobj(response, output)
-            size = destination.stat().st_size
-            if not size or (expected_size is not None and size != expected_size):
-                raise OSError('Release asset is empty or incomplete')
+            with destination.open('wb') as output:
+                for chunk in _github_chunks(url):
+                    output.write(chunk)
             return
-        except (OSError, HTTPException) as exc:
+        except FirmwareSourceError:
             if attempt == 2:
-                raise OSError(f'Could not download {url}: {exc}') from exc
+                raise
 
 
 def _published_firmware(api_url, repository):
     candidates = []
     page = 1
     while True:
-        with urlopen(f'{api_url}/repos/{repository}/releases?per_page=100&page={page}', timeout=30) as response:
-            releases = json.load(response)
+        url = f'{api_url}/repos/{repository}/releases?per_page=100&page={page}'
+        try:
+            releases = json.loads(b''.join(_github_chunks(url)))
+        except ValueError as exc:
+            raise FirmwareSourceError('Invalid GitHub firmware release listing') from exc
         if not isinstance(releases, list):
-            raise ValueError('Invalid GitHub firmware release listing')
+            raise FirmwareSourceError('Invalid GitHub firmware release listing')
 
         for release in releases:
             tag = release['tag_name']
@@ -109,7 +126,7 @@ def _published_firmware(api_url, repository):
         page += 1
 
     if not candidates:
-        raise ValueError('No published Echo or Tango firmware releases found')
+        raise FirmwareSourceError('No published Echo or Tango firmware releases found')
     return sorted(candidates, key=lambda candidate: candidate[0].lower().startswith(('latest-', 'beta-')))
 
 
@@ -159,7 +176,7 @@ def sync_latest_firmware(database, data_root):
                     _download(f'{release_url}/{quote(tag, safe="")}/{asset}', bundle / asset)
                 hashes = _asset_hashes(bundle, assets)
                 if any(hashes[name] != digest for name, digest in expected.items()):
-                    raise ValueError(f'GitHub firmware checksum mismatch for {tag}')
+                    raise FirmwareSourceError(f'GitHub firmware checksum mismatch for {tag}')
                 folder = _bundle_folder(device, hashes)
                 if folder in bundles:
                     continue
@@ -167,7 +184,7 @@ def sync_latest_firmware(database, data_root):
             pattern = rf'{device.upper()}-v({_VERSION})'.encode('ascii')
             versions = set(re.findall(pattern, (bundle / 'firmware.bin').read_bytes()))
             if len(versions) != 1:
-                raise ValueError(f'Expected one embedded firmware version in {tag}, found {len(versions)}')
+                raise FirmwareSourceError(f'Expected one embedded firmware version in {tag}, found {len(versions)}')
             version = versions.pop().decode('ascii')
             bundles[folder] = tag, bundle, {
                 'name': release_name, 'device_type': device, 'version': version,

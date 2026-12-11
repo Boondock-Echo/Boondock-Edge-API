@@ -2,6 +2,7 @@
 
 import io
 import json
+import sqlite3
 import time
 import wave
 from datetime import datetime, timedelta, timezone
@@ -25,15 +26,41 @@ def _wait_for_event(mac, event_type, timeout=2.0):
 
 def test_cloud_event_is_persisted_and_listed(recording_store):
     cloud_device_events.persist_cloud_device_event_async(
-        "AABBCCDDEEFF", 11, "ping", {"sequence": 1}
+        "AABBCCDDEEFF", "ping", {"sequence": 1}
     )
 
     event = _wait_for_event("AABBCCDDEEFF", "ping")
     cloud_device_events.shutdown_cloud_event_writer()
 
     assert event is not None
-    assert event["event_type_id"] == 11
+    assert event["event_type"] == "ping"
+    assert "event_type_id" not in event
     assert event["payload"] == {"sequence": 1}
+
+
+def test_cloud_event_schema_enforces_the_event_names(recording_store):
+    database, _ = recording_store
+    insert = "INSERT INTO cloud_device_events (mac, event_type, created_at) VALUES ('AABBCCDDEEFF', ?, 'now')"
+    with sqlite3.connect(database) as connection:
+        for event_type in ('ping', 'online', 'offline', 'record_begin', 'record_end', 'warning', 'error', 'fatal_error'):
+            connection.execute(insert, (event_type,))
+        for invalid in (11, 'heartbeat', 'unknown', None):
+            with pytest.raises(sqlite3.IntegrityError):
+                connection.execute(insert, (invalid,))
+
+
+def test_event_io_leaves_table_creation_to_setup_or_upgrade(monkeypatch, tmp_path):
+    from config import Config
+
+    database = tmp_path / 'recordings.db'
+    with sqlite3.connect(database) as connection:
+        connection.execute('CREATE TABLE recordings (id INTEGER PRIMARY KEY)')
+    monkeypatch.setattr(Config, 'get_recordings_db_path', lambda: database)
+
+    cloud_device_events._write_cloud_event_batch([('AABBCCDDEEFF', 'ping', None, 'now')])
+    assert cloud_device_events.list_cloud_events_for_mac('AABBCCDDEEFF') == []
+    with sqlite3.connect(database) as connection:
+        assert connection.execute('PRAGMA table_info(cloud_device_events)').fetchall() == []
 
 
 def test_v1_events_bootstraps_device_and_returns_token(
@@ -56,7 +83,7 @@ def test_v1_events_bootstraps_device_and_returns_token(
         "/api/v1/events",
         json={
             "mac_address": "E0:8C:FE:64:0C:14",
-            "event_type": "ping",
+            "event_type": " PING ",
             "event_data": {"sequence": 1},
         },
     )
@@ -105,6 +132,28 @@ def _test_wav():
     return audio, "test.wav"
 
 
+@pytest.mark.parametrize('source', ['standalone', 'upload'])
+def test_device_events_apply_the_same_states_from_either_source(device_upload_api, source):
+    from app.services.channel_state import get_channel_visual_state
+
+    client, headers, mac = device_upload_api
+    for event_type, expected_state in [('record_begin', 'recording'), ('ping', 'recording'), ('offline', 'offline')]:
+        event = {'event_type': event_type}
+        if source == 'standalone':
+            response = client.post('/api/v1/events', headers=headers, json={**event, 'mac_address': mac})
+        else:
+            response = client.post('/api/v2/audio/upload', headers=headers, data={
+                'audio_file': _test_wav(), 'events': json.dumps([event]),
+            })
+        assert response.status_code == 200
+        assert get_channel_visual_state(mac) == expected_state
+
+    assert _wait_for_event(mac, 'offline') is not None
+    assert [event['event_type'] for event in cloud_device_events.list_cloud_events_for_mac(mac)] == [
+        'offline', 'ping', 'record_begin',
+    ]
+
+
 def test_audio_upload_saves_events_in_order_after_saving_audio(device_upload_api):
     from app.services.channel_state import get_channel_visual_state
 
@@ -112,7 +161,7 @@ def test_audio_upload_saves_events_in_order_after_saving_audio(device_upload_api
     events = [
         {"event_type": "record_begin", "event_data": {"sequence": 1}},
         {"event_type": "unknown"},
-        {"event_type": "warning", "event_data": {"message": "x" * 61000}},
+        {"event_type": " WARNING ", "event_data": {"message": "x" * 61000}},
         {"event_type": "offline"},
         *([None] * 96),
         {"event_type": "online"},

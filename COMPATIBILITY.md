@@ -18,6 +18,8 @@ The Edge backend in this repo now supports **both** legacy Edge firmware and **c
 
 **Cloud lifecycle events** are stored in SQLite table **`cloud_device_events`** on the **recordings** database (async insert after `200`, MAC stored as **12 hex uppercase**). Those events also drive **channel visual state** (online / recording / idle / error / warning) and **offline** when no activity for ~150s.
 
+The stored event names are `ping`, `online`, `offline`, `record_begin`, `record_end`, `warning`, `error`, and `fatal_error`. The upgrade recreates the legacy event table and clears its history. Devices can still receive pending settings through legacy lifecycle events such as `heartbeat` and `settings_updated`.
+
 **Dashboard device logs:** `GET /api/v1/devices/<mac>/logs/files`, `GET /api/v1/devices/<mac>/logs/content?date=YYYY-MM-DD` or `?path=…`, and `GET /api/v1/devices/<mac>/events?limit=100&types=warning,error,fatal_error` (optional `types` filter).
 
 **Firmware OTA:** Each entry in `firmware.json` should include a **`version`** string (e.g. `1.2.0`) for comparisons, and **`firmware/firmware.bin`** must exist under that entry’s folder for an upgrade to be offered.
