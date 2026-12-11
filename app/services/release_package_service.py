@@ -74,7 +74,7 @@ def _installation_lock():
 
 def get_status() -> dict:
     return {
-        "installed": read_json_object(DATA_ROOT / "manifest.json", missing_ok=True),
+        "installed": read_json_object(api_root().parent / "manifest.json", missing_ok=True),
         "backups": _load_state()["backups"],
     }
 
@@ -299,8 +299,8 @@ def _snapshot(component: str, identifier: str) -> dict:
         source = api_root() / name
         if source.exists():
             _copy(source, files / name)
-    with manifest_lock(DATA_ROOT):
-        manifest = read_json_object(DATA_ROOT / "manifest.json", missing_ok=True)
+    with manifest_lock(api_root().parent):
+        manifest = read_json_object(api_root().parent / "manifest.json", missing_ok=True)
         metadata = manifest.get(component)
     databases = []
     if component == "api":
@@ -330,7 +330,7 @@ def _restore(entry: dict) -> None:
         for name in entry["databases"]:
             # SQLite backup restores safely even when WAL files exist.
             _sqlite_backup(snapshot / "databases" / name, db_dir / name)
-    update_component(DATA_ROOT, component, entry["metadata"])
+    update_component(api_root().parent, component, entry["metadata"])
 
 
 def _record_backup(entry: dict) -> None:
@@ -401,7 +401,7 @@ def _apply_component(data: bytes, component: str, tag: str, repository: str) -> 
                 _run_upgrade()
             else:
                 _copy(source, api_root() / "build")
-                update_component(DATA_ROOT, component, info)
+                update_component(api_root().parent, component, info)
         except Exception:
             _restore(entry)
             raise

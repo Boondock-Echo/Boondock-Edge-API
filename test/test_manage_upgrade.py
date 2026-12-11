@@ -40,7 +40,7 @@ def installation(monkeypatch, tmp_path):
 def test_missing_version_runs_all_migrations(monkeypatch, installation, manifest):
     data, code, info = installation
     if manifest is not None:
-        (data / "manifest.json").write_text(json.dumps(manifest))
+        (code.parent / "manifest.json").write_text(json.dumps(manifest))
     called = []
     monkeypatch.setattr("migrations.authorization.upgrade_authorization_schema",
                         lambda path: called.append("authorization"))
@@ -52,7 +52,9 @@ def test_missing_version_runs_all_migrations(monkeypatch, installation, manifest
     assert called == ["authorization", "dashboard", (data / 'settings.db', data)]
     with sqlite3.connect(data / 'settings.db') as database:
         assert database.execute('SELECT threshold, synced FROM channels').fetchone() == ('35', 0)
-    assert json.loads((data / "manifest.json").read_text()) == {**(manifest or {}), "api": info}
+    assert json.loads((code.parent / "manifest.json").read_text()) == {**(manifest or {}), "api": info}
+    assert (code.parent / ".manifest.lock").is_file()
+    assert not (data / "manifest.json").exists()
 
 
 @pytest.mark.parametrize("current", [
@@ -61,13 +63,13 @@ def test_missing_version_runs_all_migrations(monkeypatch, installation, manifest
 def test_installed_version_skips_pre_manifest_migrations(monkeypatch, installation, current):
     data, _, info = installation
     original = {"api": {"version": current}, "dashboard": {"version": "3.0.0"}, "future": [1]}
-    (data / "manifest.json").write_text(json.dumps(original))
+    (data.parent / "manifest.json").write_text(json.dumps(original))
     def unexpected(*args):
         pytest.fail("Pre-manifest migrations must not run for a versioned installation")
     monkeypatch.setattr("migrations.authorization.upgrade_authorization_schema", unexpected)
     monkeypatch.setattr("migrations.dashboard_cutover.upgrade_dashboard_schema", unexpected)
     assert manage.main(["upgrade"]) == 0
-    assert json.loads((data / "manifest.json").read_text()) == {**original, "api": info}
+    assert json.loads((data.parent / "manifest.json").read_text()) == {**original, "api": info}
     with sqlite3.connect(data / 'settings.db') as database:
         assert database.execute('SELECT threshold, synced FROM channels').fetchone() == ('35', 0)
         database.execute('UPDATE channels SET synced=1')
@@ -78,7 +80,7 @@ def test_installed_version_skips_pre_manifest_migrations(monkeypatch, installati
 
 def test_channel_migration_failure_preserves_versioned_manifest(monkeypatch, installation):
     data, _, _ = installation
-    path = data / 'manifest.json'
+    path = data.parent / 'manifest.json'
     original = '{ "api": {"version": "2.0.0-beta.9"}, "dashboard": {"custom": 42} }\n'
     path.write_text(original)
 
@@ -93,7 +95,7 @@ def test_channel_migration_failure_preserves_versioned_manifest(monkeypatch, ins
 
 def test_upgrade_replaces_legacy_device_event_tables_only_once(installation):
     data, _, _ = installation
-    (data / 'manifest.json').write_text(json.dumps({'api': {'version': '2.0.0-beta.9'}}))
+    (data.parent / 'manifest.json').write_text(json.dumps({'api': {'version': '2.0.0-beta.9'}}))
     databases = [data / 'recordings.db', data / 'archived.db']
     for path in databases:
         with sqlite3.connect(path) as db:
@@ -134,7 +136,7 @@ def test_upgrade_only_defers_remote_firmware_failures(monkeypatch, installation,
 
     data, _, build_info = installation
     installed = {'api': {'version': '2.0.0-beta.9'}}
-    manifest = data / 'manifest.json'
+    manifest = data.parent / 'manifest.json'
     manifest.write_text(json.dumps(installed))
     database = data / 'recordings.db'
     with sqlite3.connect(database) as db:
@@ -158,7 +160,7 @@ def test_upgrade_only_defers_remote_firmware_failures(monkeypatch, installation,
 
 def test_failure_preserves_manifest_bytes(monkeypatch, installation):
     data, _, _ = installation
-    path = data / "manifest.json"
+    path = data.parent / "manifest.json"
     original = '{ "dashboard": {"custom": 42} }\n'
     path.write_text(original)
     def fail(*args):
@@ -176,14 +178,14 @@ def test_failure_does_not_create_missing_manifest(monkeypatch, installation):
     monkeypatch.setattr("migrations.authorization.upgrade_authorization_schema", fail)
     with pytest.raises(RuntimeError):
         manage.upgrade()
-    assert not (data / "manifest.json").exists()
+    assert not (data.parent / "manifest.json").exists()
 
 
 def test_invalid_build_is_rejected_without_recording_metadata(installation):
     data, code, _ = installation
     (code / "build-info.json").write_text('{"version":"2.0.0"}')
     assert manage.main(["upgrade"]) == 1
-    assert not (data / "manifest.json").exists()
+    assert not (data.parent / "manifest.json").exists()
 
 
 def test_legacy_migrations_are_safe_to_retry_on_current_schema(monkeypatch, installation):
@@ -203,7 +205,7 @@ def test_legacy_migrations_are_safe_to_retry_on_current_schema(monkeypatch, inst
         tables = {row[0] for row in database.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert "schema_migrations" not in tables
         assert database.execute("SELECT COUNT(*) FROM groups WHERE name='Default'").fetchone()[0] == 1
-    assert json.loads((data / "manifest.json").read_text())["api"] == info
+    assert json.loads((data.parent / "manifest.json").read_text())["api"] == info
 
 
 def test_upgrade_requires_no_version_arguments():
@@ -238,7 +240,7 @@ def test_authorization_legacy_upgrade_preserves_data_on_retry(tmp_path):
 
 def test_cli_upgrade_failure_does_not_record_metadata(monkeypatch, installation):
     data, _, _ = installation
-    path = data / "manifest.json"
+    path = data.parent / "manifest.json"
     original = '{ "dashboard": {"version": "3.0.0"} }\n'
     path.write_text(original)
 
@@ -256,10 +258,10 @@ def test_cli_setup_records_metadata_after_success(monkeypatch, installation):
     monkeypatch.setattr(manage, "load_setup", lambda path: {})
 
     def initialize(setup):
-        assert not (data / "manifest.json").exists()
+        assert not (data.parent / "manifest.json").exists()
         called.append("setup")
 
     monkeypatch.setattr(manage, "initialize", initialize)
     assert manage.main(["setup", "--config", str(code / "setup.json")]) == 0
     assert called == ["setup"]
-    assert json.loads((data / "manifest.json").read_text()) == {"api": info}
+    assert json.loads((data.parent / "manifest.json").read_text()) == {"api": info}
