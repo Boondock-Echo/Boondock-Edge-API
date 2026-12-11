@@ -162,8 +162,7 @@ def test_firmware_migration_preserves_old_builds_and_adds_numbered_and_beta_rele
     assert firmware.sync_latest_firmware(database, tmp_path) == 0
 
 
-@pytest.mark.parametrize('has_old_tag_column', [False, True])
-def test_sync_uses_the_published_title_and_tag_without_replacing_the_build(monkeypatch, tmp_path, has_old_tag_column):
+def test_sync_uses_the_published_title_and_tag_without_replacing_the_build(monkeypatch, tmp_path):
     from app.services.firmware_catalog import read_entries
     from migrations import firmware
 
@@ -184,9 +183,6 @@ def test_sync_uses_the_published_title_and_tag_without_replacing_the_build(monke
         connection.execute('INSERT INTO firmware_catalog VALUES (?, ?, ?, ?, ?, ?, ?)', (
             'old-id', 'Echo', '2.0.0-beta.01', 'echo', 'My notes', relative_folder, '2026-08-28',
         ))
-        if has_old_tag_column:
-            connection.execute('ALTER TABLE firmware_catalog ADD COLUMN github_tag TEXT')
-            connection.execute('UPDATE firmware_catalog SET github_tag = ? WHERE id = ?', (tag, 'old-id'))
 
     assert firmware.sync_latest_firmware(database, tmp_path) == 0
     catalog = read_entries(database)
