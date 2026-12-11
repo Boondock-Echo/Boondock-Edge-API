@@ -238,8 +238,8 @@ def upgrade() -> None:
     from migrations.cloud_device_events import upgrade_cloud_device_events_schema
     from migrations.keyword_actions import upgrade_keyword_actions_schema
 
-    with manifest_lock(DATA_ROOT):
-        path = DATA_ROOT / "manifest.json"
+    with manifest_lock(CODE_ROOT.parent):
+        path = CODE_ROOT.parent / "manifest.json"
         manifest = read_json_object(path, missing_ok=True)
         installed = manifest.get("api") or {}
         if not isinstance(installed, dict):
@@ -309,7 +309,7 @@ def main(argv: list[str] | None = None) -> int:
         except FirmwareSourceError as exc:
             LOGGER.warning("Firmware refresh deferred: %s", exc)
 
-        update_component(DATA_ROOT, "api", read_build_info(CODE_ROOT))
+        update_component(CODE_ROOT.parent, "api", read_build_info(CODE_ROOT))
         LOGGER.info("API %s completed successfully in %s", args.command, DATA_ROOT)
     except (ValueError, OSError, RuntimeError) as exc:
         LOGGER.error("%s failed: %s", args.command, exc)

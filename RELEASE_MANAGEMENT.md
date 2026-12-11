@@ -24,7 +24,7 @@ and letter suffixes are supported.
 
 ## Persistent installation metadata
 
-`DATA_ROOT/manifest.json` belongs to the installer. Its `api` and `dashboard`
+`CODE_ROOT.parent / "manifest.json"` belongs to the installer. Its `api` and `dashboard`
 entries contain the corresponding component's build information. Other entries
 are preserved. File replacement is atomic and component updates take a shared
 manifest lock to prevent lost updates.
