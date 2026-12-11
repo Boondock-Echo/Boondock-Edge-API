@@ -27,6 +27,7 @@ def installation(monkeypatch, tmp_path):
     settings = data / 'settings.db'
     monkeypatch.setattr(manage.Config, 'get_settings_db_path', lambda: settings)
     monkeypatch.setattr(manage.Config, 'get_recordings_db_path', lambda: data / 'recordings.db')
+    monkeypatch.setattr('migrations.firmware.sync_latest_firmware', lambda database, data_root: None)
     from app.services import db_initializer
     db_initializer._create_database_schema()
     with sqlite3.connect(settings) as database:
@@ -45,8 +46,10 @@ def test_missing_version_runs_all_migrations(monkeypatch, installation, manifest
                         lambda path: called.append("authorization"))
     monkeypatch.setattr("migrations.dashboard_cutover.upgrade_dashboard_schema",
                         lambda settings, recordings: called.append("dashboard"))
+    monkeypatch.setattr("migrations.firmware.sync_latest_firmware",
+                        lambda settings, root: called.append((settings, root)))
     assert manage.main(["upgrade"]) == 0
-    assert called == ["authorization", "dashboard"]
+    assert called == ["authorization", "dashboard", (data / 'settings.db', data)]
     with sqlite3.connect(data / 'settings.db') as database:
         assert database.execute('SELECT threshold, synced FROM channels').fetchone() == ('35', 0)
     assert json.loads((data / "manifest.json").read_text()) == {**(manifest or {}), "api": info}
@@ -86,6 +89,71 @@ def test_channel_migration_failure_preserves_versioned_manifest(monkeypatch, ins
     with pytest.raises(RuntimeError, match='Channel migration failed'):
         manage.upgrade()
     assert path.read_text() == original
+
+
+def test_upgrade_replaces_legacy_device_event_tables_only_once(installation):
+    data, _, _ = installation
+    (data / 'manifest.json').write_text(json.dumps({'api': {'version': '2.0.0-beta.9'}}))
+    databases = [data / 'recordings.db', data / 'archived.db']
+    for path in databases:
+        with sqlite3.connect(path) as db:
+            db.executescript('''
+                CREATE TABLE recordings (id INTEGER PRIMARY KEY);
+                INSERT INTO recordings VALUES (42);
+                CREATE TABLE cloud_device_events (
+                    id INTEGER PRIMARY KEY, mac TEXT NOT NULL, event_type_id INTEGER NOT NULL,
+                    event_type TEXT NOT NULL, payload TEXT, created_at TEXT NOT NULL
+                );
+                INSERT INTO cloud_device_events VALUES (1, 'AABBCCDDEEFF', 11, 'ping', NULL, 'old');
+            ''')
+
+    unopened_events_db = data / 'unopened-events.db'
+    with sqlite3.connect(unopened_events_db) as db:
+        db.executescript('CREATE TABLE recordings (id INTEGER PRIMARY KEY); INSERT INTO recordings VALUES (42);')
+
+    assert manage.main(['upgrade']) == 0
+    databases.append(unopened_events_db)
+    for path in databases:
+        with sqlite3.connect(path) as db:
+            columns = {column[1] for column in db.execute('PRAGMA table_info(cloud_device_events)')}
+            assert 'event_type' in columns and 'event_type_id' not in columns
+            assert db.execute('SELECT id FROM cloud_device_events').fetchall() == []
+            db.execute("INSERT INTO cloud_device_events (mac, event_type, created_at) VALUES ('AABBCCDDEEFF', 'ping', 'new')")
+
+    assert manage.main(['upgrade']) == 0
+    for path in databases:
+        with sqlite3.connect(path) as db:
+            assert db.execute('SELECT id FROM recordings').fetchall() == [(42,)]
+            assert db.execute('SELECT event_type, created_at FROM cloud_device_events').fetchall() == [('ping', 'new')]
+
+
+@pytest.mark.parametrize('remote_failure', [True, False])
+def test_upgrade_only_defers_remote_firmware_failures(monkeypatch, installation, caplog, remote_failure):
+    from app.services.cloud_device_events import _write_cloud_event_batch
+    from migrations.firmware import FirmwareSourceError
+
+    data, _, build_info = installation
+    installed = {'api': {'version': '2.0.0-beta.9'}}
+    manifest = data / 'manifest.json'
+    manifest.write_text(json.dumps(installed))
+    database = data / 'recordings.db'
+    with sqlite3.connect(database) as db:
+        db.executescript('CREATE TABLE recordings (id INTEGER PRIMARY KEY); INSERT INTO recordings VALUES (42);')
+
+    def unavailable(*_args):
+        if remote_failure:
+            raise FirmwareSourceError('Firmware download unavailable')
+        raise PermissionError('Cannot write local firmware storage')
+
+    monkeypatch.setattr('migrations.firmware.sync_latest_firmware', unavailable)
+    assert manage.main(['upgrade']) == (0 if remote_failure else 1)
+    expected = {'api': build_info} if remote_failure else installed
+    assert json.loads(manifest.read_text()) == expected
+    assert ('Firmware refresh deferred' in caplog.text) == remote_failure
+    _write_cloud_event_batch([('AABBCCDDEEFF', 'ping', None, 'now')])
+    with sqlite3.connect(database) as db:
+        assert db.execute('SELECT id FROM recordings').fetchall() == [(42,)]
+        assert db.execute('SELECT event_type FROM cloud_device_events').fetchall() == [('ping',)]
 
 
 def test_failure_preserves_manifest_bytes(monkeypatch, installation):

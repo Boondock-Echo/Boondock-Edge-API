@@ -1,5 +1,6 @@
 from config import Config
 from app.utils.sqlite_utils import connect_sqlite
+from .cloud_device_event_schema import CLOUD_EVENT_SCHEMA
 
 # Get database path from centralized config
 # Get recordings database path (will use event_name from settings if available)
@@ -35,6 +36,7 @@ def initialize_db():
     from .keyword_action_schema import KEYWORD_ACTION_SCHEMA
     for statement in KEYWORD_ACTION_SCHEMA:
         cursor.execute(statement)
+    cursor.execute(CLOUD_EVENT_SCHEMA)
     
     cursor.execute('''
         CREATE INDEX IF NOT EXISTS idx_recordings_timestamp 

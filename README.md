@@ -206,11 +206,18 @@ overwrite operational data. The data root may contain:
 
 ```text
 db/                 SQLite settings, recordings metadata, logs, and secret key
+firmware/           Local firmware binaries with catalog entries in settings.db
 recordings/         Received and processed audio
 logs/               Application and device logs
 dashboard/          Optional dashboard build
 docs/               Downloadable documentation files
 ```
+
+API setup, upgrade, and **Check for Firmware** import published numbered, latest,
+and beta Echo and Tango builds from GitHub. Existing catalog entries stay
+available. Device flashing requires `bootloader.bin`, `partitions.bin`, and
+`firmware.bin`. Some GitHub releases provide `firmware.bin` for OTA only.
+The first catalog migration imports entries from `firmware/firmware.json`.
 
 Device settings reported to `POST /api/device/settings` update the channel selected
 by `mac_address` in SQLite. The legacy form fields (`mac_address` and a JSON

@@ -228,13 +228,14 @@ def initialize(setup: dict[str, Any]) -> None:
     if "boondock_edge" in selected:
         auto_configure_connected_edge_devices(settings_manager)
 
-    LOGGER.info("API setup completed successfully in %s", DATA_ROOT)
+    LOGGER.info("API databases initialized in %s", DATA_ROOT)
 
 def upgrade() -> None:
     """Apply every migration after the installed version."""
     from migrations.authorization import upgrade_authorization_schema
     from migrations.dashboard_cutover import upgrade_dashboard_schema
     from migrations.channel_settings_sync import upgrade_channel_settings_schema
+    from migrations.cloud_device_events import upgrade_cloud_device_events_schema
     from migrations.keyword_actions import upgrade_keyword_actions_schema
 
     with manifest_lock(DATA_ROOT):
@@ -257,10 +258,11 @@ def upgrade() -> None:
         # No release version has yet been assigned to channel delivery tracking.
         upgrade_channel_settings_schema(Config.get_settings_db_path())
         upgrade_keyword_actions_schema(Config.get_settings_db_path(), Config.get_recordings_db_path())
+        upgrade_cloud_device_events_schema(Config.get_recordings_db_path().parent)
 
         # Add future migrations here with independent version checks, in order.
 
-    LOGGER.info("API upgrade completed successfully in %s", DATA_ROOT)
+    LOGGER.info("Database migrations completed in %s", DATA_ROOT)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -294,12 +296,21 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     try:
+        from migrations.firmware import FirmwareSourceError, sync_latest_firmware
+
         if args.command == "setup":
             initialize(load_setup(args.config))
         elif args.command == "upgrade":
             upgrade()
 
+        LOGGER.info("Checking GitHub for firmware releases...")
+        try:
+            sync_latest_firmware(Config.get_settings_db_path(), DATA_ROOT)
+        except FirmwareSourceError as exc:
+            LOGGER.warning("Firmware refresh deferred: %s", exc)
+
         update_component(DATA_ROOT, "api", read_build_info(CODE_ROOT))
+        LOGGER.info("API %s completed successfully in %s", args.command, DATA_ROOT)
     except (ValueError, OSError, RuntimeError) as exc:
         LOGGER.error("%s failed: %s", args.command, exc)
         return 1

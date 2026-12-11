@@ -4,7 +4,7 @@ Migration utility to migrate JSON files to SQLite settings.db database.
 
 This script should be run manually when migrating from JSON-based configuration
 to SQLite-based configuration. It reads all JSON files from the db/ folder
-and migrates them to settings.db.
+and migrates them to settings.db. It also refreshes the firmware catalog from GitHub.
 
 Usage:
     python migration.py
@@ -20,7 +20,9 @@ from pathlib import Path
 BACKEND_DIR = Path(__file__).parent.absolute()
 sys.path.insert(0, str(BACKEND_DIR))
 
+from config import Config, DATA_ROOT
 from app.services.settings_manager import SettingsManager
+from migrations.firmware import sync_latest_firmware
 
 logging.basicConfig(
     level=logging.INFO,
@@ -62,7 +64,6 @@ def migrate_json_to_sqlite():
         'reboot_history.json': os.path.join(_DB_DIR, 'reboot_history.json'),
         'scanner_inventory.json': os.path.join(_DB_DIR, 'scanner_inventory.json'),
         'recorders_inventory.json': os.path.join(_DB_DIR, 'recorders_inventory.json'),
-        'firmware_metadata.json': os.path.join(_DB_DIR, 'firmware_metadata.json'),
         'queue.json': os.path.join(_DB_DIR, 'queue.json'),
         'gpio_config.json': os.path.join(_DB_DIR, 'gpio_config.json'),
     }
@@ -282,19 +283,6 @@ def migrate_json_to_sqlite():
             logger.error(f"✗ Error migrating recorders_inventory.json: {e}")
             error_count += 1
     
-    # Migrate firmware_metadata.json
-    if os.path.exists(json_files['firmware_metadata.json']):
-        try:
-            with open(json_files['firmware_metadata.json'], 'r', encoding='utf-8') as f:
-                firmware_metadata_data = json.load(f)
-            if isinstance(firmware_metadata_data, dict):
-                settings_manager.save_firmware_metadata(firmware_metadata_data)
-            logger.info("✓ Migrated firmware_metadata.json")
-            migrated_count += 1
-        except Exception as e:
-            logger.error(f"✗ Error migrating firmware_metadata.json: {e}")
-            error_count += 1
-    
     # Migrate queue.json
     if os.path.exists(json_files['queue.json']):
         try:
@@ -334,6 +322,7 @@ def migrate_json_to_sqlite():
 if __name__ == '__main__':
     try:
         migrate_json_to_sqlite()
+        sync_latest_firmware(Config.get_settings_db_path(), DATA_ROOT)
     except Exception as e:
         logger.error(f"Migration failed: {e}")
         sys.exit(1)

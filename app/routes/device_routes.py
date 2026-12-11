@@ -72,11 +72,38 @@ from ..services.device_health_monitor import (
 )
 from ..services.cloud_device_events import (
     persist_cloud_device_event_async,
-    cloud_event_type_id,
     list_cloud_events_for_mac,
+    parse_upload_events,
 )
 
 device_bp = Blueprint('device', __name__)
+
+_EVENT_VISUAL_STATES = {
+    "online": "online",
+    "offline": "offline",
+    "record_begin": ChannelVisualState.RECORDING,
+    "record_end": ChannelVisualState.IDLE,
+    "warning": ChannelVisualState.WARNING,
+    "error": ChannelVisualState.ERROR,
+    "fatal_error": ChannelVisualState.ERROR,
+}
+
+
+def _process_device_event(mac_key, event_type, event_data):
+    persist_cloud_device_event_async(mac_key, event_type, event_data)
+    touch_device_activity(mac_key)
+    track_event(mac_key)
+    if event_type in ("online", "ping"):
+        track_connection(mac_key)
+
+    state = _EVENT_VISUAL_STATES.get(event_type)
+    if event_type == "ping" and get_stored_visual_state(mac_key) != ChannelVisualState.RECORDING:
+        state = "online"
+    if state == ChannelVisualState.ERROR:
+        track_error(mac_key)
+    if state:
+        set_channel_visual_state(mac_key, state)
+
 
 def _device_logs_root(mac_key: str) -> str:
     return DATA_ROOT / "logs" / mac_key.lower()
@@ -128,21 +155,17 @@ def post_v1_events():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({'error': 'JSON body is required'}), 400
-    if not (data.get('mac_address') or '').strip() or not (
-        data.get('event_type') or ''
-    ).strip():
+    mac_address = data.get('mac_address')
+    raw_type = data.get('event_type')
+    event_type = raw_type.strip().lower() if isinstance(raw_type, str) else ''
+    if not isinstance(mac_address, str) or not mac_address.strip() or not event_type:
         return jsonify({'error': 'Missing required fields'}), 400
     try:
         """Cloud API: JSON body mac_address, event_type, optional event_data (DEVICE_API.md)."""
-        mac_colon = _normalize_cloud_mac_address(data.get("mac_address") or "")
+        mac_colon = _normalize_cloud_mac_address(mac_address)
         if not mac_colon:
             return jsonify({"error": "Missing required fields"}), 400
 
-        event_type = (data.get("event_type") or "").strip()
-        if not event_type:
-            return jsonify({"error": "Missing required fields"}), 400
-
-        event_type_id = cloud_event_type_id(event_type)
         event_data = data.get("event_data")
         if event_data is not None and not isinstance(event_data, dict):
             event_data = {"value": event_data}
@@ -184,37 +207,7 @@ def post_v1_events():
                 new_token, expires_at = generate_token(mac_colon)
             warning = "Invalid token" if not warning else warning + "; Invalid token"
 
-        persist_cloud_device_event_async(
-            mac_key, event_type_id, event_type, event_data
-        )
-
-        touch_device_activity(mac_key)
-
-        et = event_type.strip().lower()
-        if et == "online":
-            track_connection(mac_key)
-            track_event(mac_key)
-            set_channel_visual_state(mac_key, "online")
-        elif et == "ping":
-            track_connection(mac_key)
-            track_event(mac_key)
-            if get_stored_visual_state(mac_key) != ChannelVisualState.RECORDING:
-                set_channel_visual_state(mac_key, "online")
-        elif et == "record_begin":
-            track_event(mac_key)
-            set_channel_visual_state(mac_key, ChannelVisualState.RECORDING)
-        elif et == "record_end":
-            track_event(mac_key)
-            set_channel_visual_state(mac_key, ChannelVisualState.IDLE)
-        elif et == "warning":
-            track_event(mac_key)
-            set_channel_visual_state(mac_key, ChannelVisualState.WARNING)
-        elif et in ("error", "fatal_error"):
-            track_event(mac_key)
-            track_error(mac_key)
-            set_channel_visual_state(mac_key, ChannelVisualState.ERROR)
-        else:
-            track_event(mac_key)
+        _process_device_event(mac_key, event_type, event_data)
 
         ts = datetime.now(timezone.utc).isoformat()
         body = {"message": "Event received", "timestamp": ts}
@@ -432,86 +425,54 @@ def device_cloud_events_list(mac, channel):
     events = list_cloud_events_for_mac(mac_key, limit=limit, event_types=type_list)
     return jsonify({"events": events, "mac": mac_key}), 200
 
+def _process_audio_upload_events(channel, raw_events):
+    events, summary = parse_upload_events(raw_events)
+    mac_key = normalize_mac_address(channel["mac"])
+    touch_device_activity(mac_key)
+    if get_stored_visual_state(mac_key) != ChannelVisualState.RECORDING:
+        set_channel_visual_state(mac_key, "online")
+
+    for event_type, event_data in events:
+        try:
+            _process_device_event(mac_key, event_type, event_data)
+        except Exception:
+            logging.exception(
+                "Could not process upload event type=%s mac=%s", event_type, mac_key
+            )
+
+    return summary
+
+
 @device_bp.route('/v1/audio/s3', methods=['POST'])
 @device_bp.route('/v2/audio/s3', methods=['POST'])
 @device_bp.route('/upload/audio', methods=['POST'])
+@device_bp.route('/v2/audio/upload', methods=['POST'])
 @require_permission(
     ['device', 'recording.create'], loader=load_request_channel, inject_as='channel'
 )
 @swag_from({
     'tags': ['Audio'],
-    'summary': 'Upload an audio file to S3 (v1: default WAV; v2: default MP3)',
+    'summary': 'Upload audio with optional device events',
     'security': [{'BearerAuth': []}],
     'consumes': ['multipart/form-data'],
     'parameters': [
+        {'name': 'audio_file', 'in': 'formData', 'type': 'file', 'required': True},
         {
-            'name': 'Authorization',
-            'in': 'header',
-            'type': 'string',
-            'required': False,
-            'description': 'Bearer token for authentication (e.g., Bearer your-token)'
-        },
-        {
-            'name': 'mac_address',
+            'name': 'events',
             'in': 'formData',
             'type': 'string',
-            'required': False,
-            'description': 'Optional MAC consistency check; credential selects the channel'
+            'description': 'JSON array of up to 100 device events',
         },
-        {
-            'name': 'audio_file',
-            'in': 'formData',
-            'type': 'file',
-            'required': True,
-            'description': 'WAV file to upload'
-        },
-        {
-            'name': 'convert_to_mp3',
-            'in': 'formData',
-            'type': 'boolean',
-            'required': False,
-            'description': 'Convert WAV → MP3 before upload',
-            'default': False
-        },
-        {
-            'name': 'tags',
-            'in': 'formData',
-            'type': 'string',
-            'required': False,
-            'description': 'JSON containing "recorder", "dock", "user" objects that will be stored as S3 tags',
-            'example': '{"recorder":{"id":"rec-01"},"dock":{"id":"dock-A"},"user":{"name":"Alice"}}'
-        },
-        {
-            'name': 'timestamp',
-            'in': 'formData',
-            'type': 'string',
-            'format': 'date-time',
-            'required': False,
-            'description': 'ISO-8601 time the clip was recorded'
-        }
     ],
     'responses': {
-        '200': {
-            'description': 'Audio uploaded successfully',
-            'schema': {
-                'type': 'object',
-                'properties': {
-                    'message': {'type': 'string'},
-                    'timestamp': {'type': 'string', 'format': 'date-time'}
-                },
-                'required': ['message', 'timestamp']
-            }
-        },
-        '400': {'description': 'Bad request'},
-        '500': {'description': 'Server error during upload or bucket creation'}
-    }
+        '200': {'description': 'Audio saved with accepted, skipped, and dropped event counts'},
+        '400': {'description': 'Invalid audio upload'},
+        '500': {'description': 'Audio could not be saved'},
+    },
 })
-def upload_audio_s3(channel):
-    """Upload audio files from Boondock devices to iDrive storage"""
+def upload_audio_with_events(channel):
     # Registering a response callback here ensures early validation returns are
-    # timed as well as the complete upload path for both routes handled by this
-    # function.
-    is_v2_audio = request.path.rstrip("/").endswith("/api/v2/audio/s3")
+    # timed as well as the complete upload path.
     request_started_at = time.perf_counter()
     step_started_at = request_started_at
     previous_log_duration_ms = 0.0
@@ -566,7 +527,9 @@ def upload_audio_s3(channel):
             key: "[REDACTED]" if key.lower() in redacted_headers else value
             for key, value in request.headers.items()
         }
-        sensitive_form_fields = {"access_token", "api_key", "password", "secret", "token"}
+        sensitive_form_fields = {
+            "access_token", "api_key", "events", "password", "secret", "token",
+        }
         form = {
             key: ["[REDACTED]"] if key.lower() in sensitive_form_fields else values
             for key, values in request.form.to_dict(flat=False).items()
@@ -656,7 +619,7 @@ def upload_audio_s3(channel):
             "yes",
         ]
     else:
-        convert_to_mp3 = bool(is_v2_audio)
+        convert_to_mp3 = True
 
     tags_param = request.form.get("tags")
     timestamp_str = request.form.get("timestamp", "").strip()
@@ -876,6 +839,8 @@ def upload_audio_s3(channel):
         if not is_s3_enabled():
             log_audio_step("s3_enabled_check")
             logging.debug("S3 upload is disabled in settings, skipping S3 upload")
+            if not local_file_saved:
+                return jsonify({"error": "Audio could not be saved"}), 500
             # Use same success message format as when S3 is enabled, so device recognizes it as success
             response = {
                 "message": "Audio uploaded successfully",
@@ -889,6 +854,7 @@ def upload_audio_s3(channel):
                 response["is_duplicate"] = is_duplicate
                 if crc_value is not None:
                     response["crc"] = crc_value
+            response["events"] = _process_audio_upload_events(channel, request.form.get("events"))
             log_audio_step("response_build")
             return jsonify(response), 200
         log_audio_step("s3_enabled_check")
@@ -918,7 +884,7 @@ def upload_audio_s3(channel):
                 wav_source = tmp_wav.name
                 temp_wav_created = True
             
-            tmp_mp3 = wav_source.replace(".wav", ".mp3")
+            tmp_mp3 = f"{os.path.splitext(wav_source)[0]}.mp3"
             try:
                 ffmpeg_cmd = [
                     "ffmpeg",
@@ -980,6 +946,9 @@ def upload_audio_s3(channel):
                     upload_source.close()
         log_audio_step("s3_upload")
 
+        if not (local_file_saved or s3_upload_success):
+            return jsonify({"error": "Audio could not be saved"}), 500
+
         response = {
             "message": "Audio uploaded successfully",
             "timestamp": utc_now.isoformat(),
@@ -994,11 +963,14 @@ def upload_audio_s3(channel):
                 response["crc"] = crc_value
 
         log_audio_step("response_build")
-        return jsonify(response), 200
 
+        response["events"] = _process_audio_upload_events(channel, request.form.get("events"))
+        return jsonify(response), 200
+    
     except Exception as exc:
         log_audio_step("error_handling")
         logging.exception("Failed during S3 upload flow: %s", exc)
+        return jsonify({"error": "Audio upload failed"}), 500
 
 
 @device_bp.route('/V1/upload/logs', methods=['POST'])
@@ -1346,7 +1318,14 @@ def get_device_settings(mac, channel):
             "type": "string",
             "required": True,
             "description": "Installed firmware version e.g. 1.0.0",
-        }
+        },
+        {
+            "name": "device_type",
+            "in": "query",
+            "type": "string",
+            "required": False,
+            "description": "Device type to match against the firmware catalog. Omit for untyped firmware.",
+        },
     ],
     "responses": {
         "200": {"description": "Upgrade status"},
@@ -1362,7 +1341,7 @@ def firmware_check():
         from ..services.firmware_device_service import find_upgrade_for_device
 
         base = request.url_root.rstrip("/")
-        up = find_upgrade_for_device(cv)
+        up = find_upgrade_for_device(cv, request.args.get("device_type", ""))
         if not up:
             return (
                 jsonify(
