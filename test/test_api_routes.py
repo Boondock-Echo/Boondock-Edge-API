@@ -12,6 +12,7 @@ import textwrap
 import pytest
 
 PUBLIC_API_METHODS = {
+    ("GET", "/api/queue/status"),
     ("POST", "/api/auth/login"),
     ("POST", "/api/events"),
     ("GET", "/api/time"),
@@ -187,7 +188,7 @@ def check_api_routes(app):
 
     expected = {
         ("POST", "/api/uploads/queue"): ("require_admin", None),
-        ("GET", "/api/queue/status"): ("require_admin", None),
+        ("GET", "/api/queue/logs"): ("require_admin", None),
         ("POST", "/api/queue/requeue/<filename>"): ("require_admin", None),
         ("GET", "/api/v1/transcriptions"): (
             "require_permission",

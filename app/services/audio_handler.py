@@ -1080,13 +1080,27 @@ class MultiChannelAudioHandler:
         }
 
     def get_queue_status(self):
-        """
-        Get queue status from current_queue.json + queue_history.json (source of truth for Transcription Engine UI).
-        If there are pending tasks but the processor thread is dead, start it.
-        """
+        """Read the queue snapshot and history without starting the processor."""
         current_data = self._read_current_queue_json()
         tasks_data = current_data.get('tasks', {})
-        pending_count = sum(1 for t in tasks_data.values() if t.get('status') == 'pending')
+        now = datetime.now(timezone.utc)
+        pending_count = 0
+        oldest_age = None
+        for task in tasks_data.values():
+            if task.get('status') != 'pending':
+                continue
+            pending_count += 1
+            created = task.get('created_at')
+            if not isinstance(created, str):
+                continue
+            try:
+                queued = datetime.fromisoformat(created.replace('Z', '+00:00'))
+            except ValueError:
+                continue
+            if queued.tzinfo is None:
+                queued = queued.replace(tzinfo=timezone.utc)
+            age = int((now - queued).total_seconds())
+            oldest_age = max(oldest_age or 0, age)
         processing_count = sum(1 for t in tasks_data.values() if t.get('status') == 'processing')
         queue_size = current_data.get('queue_size', 0)
         total_current = len(tasks_data)
@@ -1098,17 +1112,29 @@ class MultiChannelAudioHandler:
         with self.upload_processor_lock:
             is_running = self.running
 
+        # Only the admin logs endpoint should expose raw exception details.
+        error = current_data.get('queue_error') or self.queue_error
+        public_error = None
+        if error:
+            if isinstance(error, dict) and error.get('type') == 'authentication':
+                public_error = {
+                    'type': 'authentication',
+                    'message': 'Transcription service authentication failed.',
+                }
+            else:
+                public_error = {'type': 'unknown', 'message': 'Transcription queue error-See Logs.'}
+
         result = {
             'queue_size': queue_size,
             'total_tasks': total_current + len(history_entries),
             'pending': pending_count,
+            'oldest_pending_age_seconds': oldest_age,
             'processing': processing_count,
             'completed': completed_count,
             'failed': failed_count,
             'is_running': is_running,
-            'queue_error': current_data.get('queue_error') or self.queue_error,
-            'timestamp': datetime.now(timezone.utc).isoformat(),
-            'source': 'current_queue.json + queue_history.json',
+            'queue_error': public_error,
+            'timestamp': now.isoformat(),
         }
         return result
 

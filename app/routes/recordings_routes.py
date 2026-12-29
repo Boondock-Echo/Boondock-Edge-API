@@ -134,7 +134,6 @@ def get_upload_status(filename):
 
 # Queue management routes - must be defined before dynamic routes
 @recordings_bp.route('/queue/status', methods=['GET'])
-@require_admin
 @swag_from({
     'tags': ['Queue'],
     'summary': 'Get transcription queue status summary',
@@ -144,28 +143,24 @@ def get_upload_status(filename):
     }
 })
 def get_queue_status():
-    """Get current transcription queue status summary."""
+    """Public queue metrics. Restrict network access at the deployment boundary."""
     try:
         audio_handler = get_audio_handler()
-        if not audio_handler:
-            return jsonify({
-                'queue_size': 0,
-                'total_tasks': 0,
-                'pending': 0,
-                'processing': 0,
-                'completed': 0,
-                'failed': 0,
-                'is_running': False
-            }), 200
-        
-        queue_status = audio_handler.get_queue_status()
-        return jsonify(queue_status), 200
-        
-    except Exception as e:
-        error_logger.error(f"Error getting queue status: {str(e)}")
-        import traceback
-        error_logger.error(traceback.format_exc())
-        return jsonify({'error': f'Internal server error: {str(e)}'}), 500
+        if audio_handler:
+            status = audio_handler.get_queue_status()
+        else:
+            status = {
+                'queue_size': 0, 'total_tasks': 0, 'pending': 0, 'processing': 0,
+                'completed': 0, 'failed': 0, 'is_running': False, 'queue_error': None,
+                'oldest_pending_age_seconds': None, 'timestamp': datetime.now(timezone.utc).isoformat(),
+            }
+        status['queue_enabled'] = bool(_settings_manager.get_setting('transcription_queue_enabled', True))
+        response = jsonify(status)
+        response.cache_control.no_store = True
+        return response
+    except Exception:
+        error_logger.exception("Error getting queue status")
+        return jsonify({'error': 'Internal server error'}), 500
 
 
 @recordings_bp.route('/queue/start', methods=['POST'])
