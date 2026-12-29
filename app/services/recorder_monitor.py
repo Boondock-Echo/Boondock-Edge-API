@@ -55,6 +55,7 @@ _reboot_history_thread = None  # Background thread for processing reboot history
 _reboot_history_stop = threading.Event()  # Set to request clean shutdown of the queue processor
 
 # Parsed message data storage
+_audio_frames = {}  # short rolling window per port for overlapping dashboard polls
 _parsed_short_status = {}  # port -> latest short status message
 # port -> { 'system': {data, timestamp}, 'recording': {...}, 'legacy': {...} } (DEVICE_SERIAL.md health is two objects)
 _parsed_health_data = {}
@@ -247,6 +248,7 @@ def _extract_mac(json_data):
 
 def _clear_port_telemetry(port):
     """Drop a previous recorder's telemetry while holding the monitoring lock."""
+    _audio_frames.pop(port, None)
     _parsed_short_status.pop(port, None)
     _parsed_health_data.pop(port, None)
     _parsed_config_data.pop(port, None)
@@ -613,6 +615,18 @@ def _process_parsed_message(port, json_data, timestamp):
 def _add_message(port, message):
     """Add a message to the in-memory buffer and log it."""
     timestamp = datetime.now(timezone.utc)
+    json_data = _parse_json_message(message)
+    if isinstance(json_data, dict) and json_data.get('ty') == 'audio':
+        # Meter traffic is transient. Keep it out of serial logs and CLI replies.
+        db = json_data.get('db')
+        mac = _extract_mac(json_data)
+        if mac and isinstance(db, list) and len(db) == 10 and all(
+                type(v) in (float, int) and -200 <= v <= 100 for v in db):
+            with _monitoring_lock:
+                if _last_known_mac.get(port) in (None, mac):
+                    frames = _audio_frames.setdefault(port, deque(maxlen=6))
+                    frames.append({'data': json_data, 'timestamp': timestamp.isoformat()})
+        return
     local_time_str = timestamp.strftime('%H:%M:%S')  # Only time, no date
     
     message_entry = {
@@ -627,8 +641,6 @@ def _add_message(port, message):
             _monitoring_messages[port] = deque(maxlen=_max_messages_per_port)
         _monitoring_messages[port].append(message_entry)
 
-    # Try to parse JSON from message
-    json_data = _parse_json_message(message)
     mac_address = _extract_mac(json_data)
     if mac_address:
         with _monitoring_lock:
@@ -1862,6 +1874,7 @@ def get_all_parsed_data(port):
     with _monitoring_lock:
         return {
             'mac': _last_known_mac.get(port),
+            'audio': list(_audio_frames.get(port, ())),
             'short': _parsed_short_status.get(port),
             'health': _normalize_health_state(_parsed_health_data.get(port)),
             'config': _parsed_config_data.get(port),

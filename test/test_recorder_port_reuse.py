@@ -27,3 +27,15 @@ def test_reused_port_discards_the_previous_recorder_telemetry(monkeypatch):
     monitor.stop_monitoring_for_device(port)
     assert monitor.get_all_parsed_data(port)['mac'] is None
     assert monitor.get_all_parsed_data(port)['config'] is None
+
+
+def test_level_frames_are_bounded_and_never_fill_serial_logs(monkeypatch):
+    monkeypatch.setattr(monitor, '_audio_frames', {})
+    port = '/dev/level-test'
+    for i in range(9):
+        monitor._add_message(port, json.dumps({'ty': 'audio', 'mc': 'AABBCCDDEEFF', 'db': [-i] * 10}))
+    frames = monitor.get_all_parsed_data(port)['audio']
+    assert len(frames) == 6 and frames[-1]['data']['db'] == [-8] * 10
+    assert not monitor.get_messages(port=port)
+    monitor._clear_port_telemetry(port)
+    assert not monitor.get_all_parsed_data(port)['audio']

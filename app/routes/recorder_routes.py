@@ -1651,6 +1651,7 @@ def get_serial_data():
         return jsonify({
             'port': port,
             'mac': data.get('mac'),
+            'audio': data.get('audio', []),
             'short': data.get('short'),
             'health': data.get('health'),
             'config': data.get('config'),
