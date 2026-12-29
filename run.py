@@ -92,8 +92,10 @@ def _select_socketio_async_mode():
     # backend that the server will use, rather than only importing gevent.
     probe_code = (
         "import gevent; import geventwebsocket; "
+        "from flask import Flask; "
         "from flask_socketio import SocketIO; "
-        "assert SocketIO(async_mode='gevent').async_mode == 'gevent'"
+        "socketio = SocketIO(Flask(__name__), async_mode='gevent'); "
+        "raise SystemExit(socketio.async_mode != 'gevent')"
     )
     probe = subprocess.run(
         [sys.executable, "-c", probe_code],
