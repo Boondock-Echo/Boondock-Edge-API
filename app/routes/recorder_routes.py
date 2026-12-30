@@ -49,7 +49,6 @@ from ..services.settings_manager import get_settings_manager
 from ..services.db_logging_manager import get_db_logging_manager
 
 _settings_manager = get_settings_manager()
-RECORDER_CONFIG_DIR = DATA_ROOT / 'db' / 'recorder_configs'
 FIRMWARE_STORAGE_DIR = DATA_ROOT / 'firmware'
 
 _firmware_sync_lock = threading.Lock()
@@ -104,56 +103,6 @@ def _save_inventory(devices):
             _settings_manager.save_recorder(device)
     except Exception as exc:
         _logger.error("Failed to save recorder inventory: %s", exc)
-
-
-def _ensure_config_storage():
-    RECORDER_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-
-
-def _sanitize_port_key(port):
-    return ''.join(char if char.isalnum() else '_' for char in port)
-
-
-def _config_path_for_port(port):
-    safe_name = _sanitize_port_key(port) + '_config'
-    return RECORDER_CONFIG_DIR / f'{safe_name}.json'
-
-
-def _load_stored_config(port):
-    _ensure_config_storage()
-    path = _config_path_for_port(port)
-    if not path.exists():
-        return None, None
-
-    try:
-        with open(path, 'r', encoding='utf-8') as handle:
-            data = json.load(handle)
-    except (OSError, json.JSONDecodeError):
-        _logger.warning("Recorder config file for %s is unreadable. Ignoring.", port)
-        return None, None
-
-    if isinstance(data, dict) and 'config' in data:
-        config = data.get('config')
-        updated_at = data.get('updated_at')
-    else:
-        config = data
-        updated_at = None
-
-    return config, updated_at
-
-
-def _store_config(port, config):
-    _ensure_config_storage()
-    path = _config_path_for_port(port)
-    updated_at = datetime.utcnow().isoformat() + 'Z'
-    payload = {
-        'port': port,
-        'config': config,
-        'updated_at': updated_at
-    }
-    with open(path, 'w', encoding='utf-8') as handle:
-        json.dump(payload, handle, indent=2)
-    return updated_at
 
 
 def _settings_allow_discovery():
@@ -487,39 +436,6 @@ def delete_recorder(port):
         }), 500
 
 
-@recorders_bp.route('/config', methods=['GET'])
-@require_admin
-def get_recorder_config():
-    port = request.args.get('port')
-    if not port:
-        return jsonify({'message': 'Port is required.'}), 400
-
-    config, updated_at = _load_stored_config(port)
-    if config is None:
-        return jsonify({'message': f'No saved configuration for {port}.'}), 404
-
-    return jsonify({'port': port, 'config': config, 'updated_at': updated_at})
-
-
-@recorders_bp.route('/config', methods=['PUT'])
-@require_admin
-def update_recorder_config():
-    payload = request.get_json(silent=True) or {}
-    port = payload.get('port')
-    config = payload.get('config')
-
-    if not port:
-        return jsonify({'message': 'Port is required.'}), 400
-    if config is None:
-        return jsonify({'message': 'Config payload is required.'}), 400
-
-    if not isinstance(config, (dict, list)):
-        return jsonify({'message': 'Config must be a JSON object or array.'}), 400
-
-    updated_at = _store_config(port, config)
-    return jsonify({'message': 'Configuration saved.', 'port': port, 'updated_at': updated_at})
-
-
 @recorders_bp.route('/config/read', methods=['POST'])
 @require_admin
 def read_recorder_config():
@@ -547,8 +463,7 @@ def read_recorder_config():
         _logger.exception('Unexpected error while reading config from %s', port)
         return jsonify({'message': f'Unexpected error while reading config from {port}: {exc}'}), 500
 
-    updated_at = _store_config(port, config)
-    return jsonify({'message': 'Configuration read from device.', 'port': port, 'config': config, 'updated_at': updated_at})
+    return jsonify({'message': 'Configuration read from device.', 'port': port, 'config': config})
 
 
 @recorders_bp.route('/config/write', methods=['POST'])
@@ -571,15 +486,10 @@ def write_recorder_config():
         return jsonify({'message': 'Config override must be a JSON object or array.'}), 400
 
     if config_override is None:
-        config, _updated_at = _load_stored_config(port)
-        if config is None:
-            return jsonify({'message': f'No saved configuration for {port}. Read or upload a config before writing.'}), 404
-    else:
-        config = config_override
-        _store_config(port, config)  # Keep disk copy in sync with override
+        return jsonify({'message': 'Config payload is required.'}), 400
 
     try:
-        write_recorder_config_to_device(port, config)
+        write_recorder_config_to_device(port, config_override)
     except FileNotFoundError:
         return jsonify({'message': f'Port {port} not found.'}), 404
     except TimeoutError as exc:
