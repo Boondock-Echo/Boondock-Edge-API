@@ -768,7 +768,11 @@ def reboot_from_terminal():
 @recorders_bp.route('/serial-ports', methods=['GET'])
 @require_admin
 def list_serial_ports():
-    """Return all available serial ports, not just ESP32 devices."""
+    ports = _serial_ports()
+    return jsonify({'ports': ports, 'count': len(ports)})
+
+
+def _serial_ports():
     ports = []
     for port in serial.tools.list_ports.comports():
         port_entry = {
@@ -782,7 +786,7 @@ def list_serial_ports():
             'hwid': port.hwid
         }
         ports.append(port_entry)
-    return jsonify({'ports': ports, 'count': len(ports)})
+    return ports
 
 
 def _get_firmware_dir(firmware_id, metadata):
@@ -1396,10 +1400,19 @@ def get_monitor_status():
             'monitoring_active': is_monitoring_active(device_port) if device_port else False
         })
     
-    return jsonify({
-        'devices': status_list,
-        'count': len(status_list)
-    })
+    result = {'devices': status_list, 'count': len(status_list)}
+    if request.args.get('snapshot') == '1':
+        result['ports'] = _serial_ports()
+        result['telemetry'] = {}
+        result['messages'] = []
+        for device in status_list:
+            name = device['port']
+            if not name:
+                continue
+            result['telemetry'][name] = get_all_parsed_data(name)
+            result['messages'].extend(get_messages(port=name, limit=100))
+        result['messages'].sort(key=lambda entry: entry.get('timestamp', ''))
+    return jsonify(result)
 
 
 @recorders_bp.route('/monitor/send', methods=['POST'])

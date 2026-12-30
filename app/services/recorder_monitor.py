@@ -626,6 +626,10 @@ def _add_message(port, message):
                 if _last_known_mac.get(port) in (None, mac):
                     frames = _audio_frames.setdefault(port, deque(maxlen=6))
                     frames.append({'data': json_data, 'timestamp': timestamp.isoformat()})
+                else:
+                    _logger.debug('Audio MAC mismatch on %s: %s != %s', port, mac, _last_known_mac.get(port))
+        else:
+            _logger.debug('Invalid audio frame on %s: mac=%s samples=%s', port, mac, len(db) if isinstance(db, list) else None)
         return
     local_time_str = timestamp.strftime('%H:%M:%S')  # Only time, no date
     
